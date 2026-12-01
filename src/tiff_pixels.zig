@@ -5,6 +5,7 @@ const system = @import("system");
 const runtime = @import("runtime");
 const source_file = @import("source");
 const platform = @import("platform/tiff_runtime.zig");
+const Extent = @import("raster").Extent;
 pub const Failure = error{ OutOfMemory, UnreadableImage, InvalidDimensions, SizeOverflow, DecodeFailed, IncompleteImage, SourceChanged, Cancelled };
 pub const Options = struct { workers: usize = 1, no_cache: bool = false, poison_allocation: bool = false, dynamic: bool = false, simd_predictor: bool = false, raw_retirement: bool = false, prefix_bytes: usize = 0, row_alignment: usize = 64, cancel: ?*const std.atomic.Value(bool) = null };
 pub const Timings = struct {
@@ -20,6 +21,18 @@ pub const Timings = struct {
     lane_min_ms: f64 = std.math.inf(f64),
     lane_max_ms: f64 = 0,
     simd_predictor: bool = false,
+};
+
+pub const Region = struct {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+
+    fn validate(self: Region, source: Extent) Failure!void {
+        if (self.width == 0 or self.height == 0 or self.x >= source.width or self.y >= source.height or
+            self.width > source.width - self.x or self.height > source.height - self.y) return error.InvalidDimensions;
+    }
 };
 
 fn openHandle(path: [:0]const u8) ?*c.TIFF {
@@ -121,11 +134,28 @@ pub const Plan = struct {
         return if (!measured and @as(u64, self.header.width) * self.header.height < 8 * 1024 * 1024) 1 else @max(1, @min(requested, rows));
     }
     pub fn decode(self: *Plan, comptime measured: bool, allocator: std.mem.Allocator, options: Options, timings: ?*Timings) Failure!Decoded {
+        return self.decodeImpl(measured, false, allocator, options, timings, {});
+    }
+    /// Decode a source-coordinate rectangle into tightly bounded RGBA16 storage.
+    /// Other orientations use the full decoder until region mapping is supported.
+    pub fn decodeRegion(self: *Plan, comptime measured: bool, allocator: std.mem.Allocator, options: Options, timings: ?*Timings, region: Region) Failure!?Decoded {
+        try region.validate(self.extent());
+        if (self.header.orientation != 1) return null;
+        return try self.decodeImpl(measured, true, allocator, options, timings, region);
+    }
+    pub fn extent(self: *const Plan) Extent {
+        return .{ .width = self.header.width, .height = self.header.height };
+    }
+    fn decodeImpl(self: *Plan, comptime measured: bool, comptime cropped: bool, allocator: std.mem.Allocator, options: Options, timings: ?*Timings, rectangle: if (cropped) Region else void) Failure!Decoded {
+        const region = if (cropped) rectangle else Region{ .x = 0, .y = 0, .width = self.header.width, .height = self.header.height };
         if (options.no_cache and !platform.noCache(self.tif)) return error.UnreadableImage;
-        const width: usize = if (self.header.orientation >= 5) self.header.height else self.header.width;
-        const height: usize = if (self.header.orientation >= 5) self.header.width else self.header.height;
-        const rows = std.math.divCeil(usize, self.header.height, self.header.block_h) catch return error.InvalidDimensions;
-        const workers = self.workerCount(options.workers, measured);
+        const width: usize = if (cropped) region.width else if (self.header.orientation >= 5) self.header.height else self.header.width;
+        const height: usize = if (cropped) region.height else if (self.header.orientation >= 5) self.header.width else self.header.height;
+        const top: usize = if (cropped) region.y else 0;
+        const bottom: usize = if (cropped) @as(usize, region.y) + region.height else self.header.height;
+        const first_block_row = top / self.header.block_h;
+        const rows = (std.math.divCeil(usize, bottom, self.header.block_h) catch return error.InvalidDimensions) - first_block_row;
+        const workers = if (cropped) @max(1, @min(options.workers, rows)) else self.workerCount(options.workers, measured);
         const layout = try storageLayout(width, height, self.header.scratch_bytes, workers, options.prefix_bytes, options.row_alignment, self.profile.len);
         const allocation_started = if (measured) runtime.now() else 0;
         const slab: []align(64) u8 = if (options.poison_allocation) allocator.alignedAlloc(u8, .fromByteUnits(64), layout.total) catch return error.OutOfMemory else allocation: {
@@ -138,15 +168,35 @@ pub const Plan = struct {
         const profile = slab[prefix + layout.pixel_bytes ..][0..self.profile.len];
         @memcpy(profile, self.profile);
         const cursor: *std.atomic.Value(usize) = @ptrCast(@alignCast(slab[layout.context_offset..].ptr));
-        cursor.* = .init(0);
+        cursor.* = .init(first_block_row * self.header.block_h);
         const work: [*]BlockWork = @ptrCast(@alignCast(slab[layout.context_offset + 64 ..].ptr));
         const use_simd = options.simd_predictor and self.header.predictor;
-        for (0..workers) |lane| work[lane] = .{ .plan = self, .cancel = options.cancel, .path = &self.name, .tif = if (lane == 0) self.tif else null, .no_cache = options.no_cache, .first_row = @intCast((rows * lane / workers) * self.header.block_h), .end_row = if (options.dynamic) self.header.height else @intCast(@min(self.header.height, (rows * (lane + 1) / workers) * self.header.block_h)), .next_row = if (options.dynamic) cursor else null, .simd_predictor = use_simd, .width = self.header.width, .height = self.header.height, .block_w = self.header.block_w, .block_h = self.header.block_h, .tiled = self.header.tiled, .orientation = self.header.orientation, .row_bytes = layout.row_bytes, .scratch = @alignCast(slab[layout.profile_offset + layout.profile_stride + layout.scratch_stride * lane ..][0..self.header.scratch_bytes]), .output = @ptrCast(@alignCast(pixels.ptr)) };
+        for (0..workers) |lane| work[lane] = .{
+            .plan = self,
+            .cancel = options.cancel,
+            .path = &self.name,
+            .tif = if (lane == 0) self.tif else null,
+            .no_cache = options.no_cache,
+            .first_row = @intCast((first_block_row + rows * lane / workers) * self.header.block_h),
+            .end_row = @intCast(if (options.dynamic) bottom else @min(bottom, (first_block_row + rows * (lane + 1) / workers) * self.header.block_h)),
+            .next_row = if (options.dynamic) cursor else null,
+            .simd_predictor = use_simd,
+            .width = self.header.width,
+            .height = self.header.height,
+            .block_w = self.header.block_w,
+            .block_h = self.header.block_h,
+            .tiled = self.header.tiled,
+            .orientation = self.header.orientation,
+            .region = region,
+            .row_bytes = layout.row_bytes,
+            .scratch = @alignCast(slab[layout.profile_offset + layout.profile_stride + layout.scratch_stride * lane ..][0..self.header.scratch_bytes]),
+            .output = @ptrCast(@alignCast(pixels.ptr)),
+        };
         if (measured) timings.?.allocation_ms = (runtime.now() - allocation_started) * 1000;
         const decode_started = if (measured) runtime.now() else 0;
         platform.run(work[0..workers], struct {
             fn run(item: *BlockWork) void {
-                runWorker(measured, item);
+                runWorker(measured, cropped, item);
             }
         }.run);
         for (work[0..workers]) |*lane| {
@@ -186,6 +236,7 @@ const BlockWork = struct {
     block_h: u32,
     tiled: bool,
     orientation: u16,
+    region: Region,
     row_bytes: usize,
     scratch: []align(64) u8,
     output: [*]u16,
@@ -193,7 +244,7 @@ const BlockWork = struct {
     failure: ?Failure = null,
     thread: ?std.Thread = null,
 };
-fn runWorker(comptime measured: bool, work: *BlockWork) void {
+fn runWorker(comptime measured: bool, comptime cropped: bool, work: *BlockWork) void {
     const started = if (measured) runtime.now() else 0;
     defer if (measured) {
         work.elapsed_ms = (runtime.now() - started) * 1000;
@@ -219,11 +270,11 @@ fn runWorker(comptime measured: bool, work: *BlockWork) void {
     defer if (!own_handle and work.simd_predictor) {
         _ = c.TIFFSetField(tif, 317, @as(c_int, 2));
     };
-    decodeBlocks(measured, work, tif) catch |err| {
+    decodeBlocks(measured, cropped, work, tif) catch |err| {
         work.failure = err;
     };
 }
-fn decodeBlocks(comptime measured: bool, work: *BlockWork, tif: *c.TIFF) Failure!void {
+fn decodeBlocks(comptime measured: bool, comptime cropped: bool, work: *BlockWork, tif: *c.TIFF) Failure!void {
     const width = work.width;
     const height = work.height;
     const block_w = work.block_w;
@@ -237,8 +288,9 @@ fn decodeBlocks(comptime measured: bool, work: *BlockWork, tif: *c.TIFF) Failure
     var by: u32 = if (work.next_row) |cursor| @intCast(@min(height, cursor.fetchAdd(block_h, .monotonic))) else work.first_row;
     while (by < work.end_row) : (by = if (work.next_row) |cursor| @intCast(@min(height, cursor.fetchAdd(block_h, .monotonic))) else by + @min(block_h, height - by)) {
         if (work.cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
-        var bx: u32 = 0;
-        while (bx < width) : (bx += @min(block_w, width - bx)) {
+        var bx: u32 = if (cropped) work.region.x / block_w * block_w else 0;
+        const right = if (cropped) work.region.x + work.region.width else width;
+        while (bx < right) : (bx += @min(block_w, right - bx)) {
             const index = if (tiled) c.TIFFComputeTile(tif, bx, by, 0, 0) else c.TIFFComputeStrip(tif, by, 0);
             const block_started = if (measured) runtime.now() else 0;
             const decoded = if (tiled) c.TIFFReadEncodedTile(tif, index, scratch.ptr, @intCast(scratch.len)) else c.TIFFReadEncodedStrip(tif, index, scratch.ptr, @intCast(scratch.len));
@@ -257,12 +309,21 @@ fn decodeBlocks(comptime measured: bool, work: *BlockWork, tif: *c.TIFF) Failure
                 const values: [*]u16 = @ptrCast(@alignCast(scratch.ptr));
                 for (0..rows) |row| @import("predictor.zig").rgb16(values[row * @as(usize, block_w) * 3 ..][0 .. @as(usize, columns) * 3]);
             }
-            if (orientation == 1) {
-                platform.insert(scratch.ptr, output + @as(usize, by) * stride + @as(usize, bx) * 4, columns, rows, @as(usize, block_w) * 6, row_bytes) catch return error.DecodeFailed;
+            if (cropped or orientation == 1) {
+                const region = if (cropped) work.region else Region{ .x = 0, .y = 0, .width = width, .height = height };
+                const x = @max(bx, region.x);
+                const y = @max(by, region.y);
+                const end_x = @min(bx + columns, right);
+                const end_y = @min(by + rows, region.y + region.height);
+                const input_offset = (@as(usize, y - by) * block_w + x - bx) * 6;
+                const out_row = @as(usize, y - region.y);
+                const out_column = @as(usize, x - region.x);
+                platform.insert(scratch.ptr + input_offset, output + out_row * stride + out_column * 4, end_x - x, end_y - y, @as(usize, block_w) * 6, row_bytes) catch return error.DecodeFailed;
                 // Initialize padding with the worker's newly written rows,
                 // avoiding a serial first-touch pass across the entire image.
-                if (bx + columns == width) for (0..rows) |row| {
-                    @memset(output[(@as(usize, by) + row) * stride + @as(usize, width) * 4 ..][0 .. stride - @as(usize, width) * 4], 0);
+                if (end_x == right) for (0..end_y - y) |row| {
+                    const samples = @as(usize, region.width) * 4;
+                    @memset(output[(out_row + row) * stride + samples ..][0 .. stride - samples], 0);
                 };
                 if (measured) work.timings.conversion_ms += (runtime.now() - conversion_started) * 1000;
                 continue;
@@ -359,4 +420,35 @@ test "TIFF helpers reject path replacement and header drift before conversion" {
     try std.testing.expect(c.TIFFSetField(plan.tif, 256, @as(u32, plan.header.width + 1)) != 0);
     try std.testing.expectError(error.SourceChanged, plan.decode(true, allocator.allocator(), .{ .workers = 1, .poison_allocation = true }, &timing));
     try std.testing.expectEqual(allocator.allocated_bytes, allocator.freed_bytes);
+}
+
+test "TIFF regions match the same full-image pixels across strip and tile boundaries" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "tests/fixtures/rgb16-orientation1.tif",
+        "tests/fixtures/rgb16-tiled-big.tif",
+    }, [_]u32{ 0, 1 }) |path, top| {
+        var plan = (try Plan.open(path)).?;
+        defer plan.deinit();
+        const full = try plan.decode(false, allocator, .{}, null);
+        defer full.deinit();
+        const region: Region = .{ .x = 1, .y = top, .width = full.width - 1, .height = full.height - top };
+        for ([_]bool{ false, true }) |dynamic| {
+            var counted = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+            const crop = (try plan.decodeRegion(false, counted.allocator(), .{ .workers = 3, .simd_predictor = true, .dynamic = dynamic }, null, region)).?;
+            defer crop.deinit();
+            try std.testing.expectEqual(region.width, crop.width);
+            try std.testing.expectEqual(region.height, crop.height);
+            const bytes = @as(usize, region.width) * 8;
+            for (0..region.height) |row| {
+                const start = row * crop.row_bytes;
+                try std.testing.expectEqualSlices(u8, full.pixels[(row + top) * full.row_bytes + 8 ..][0..bytes], crop.pixels[start..][0..bytes]);
+                try std.testing.expect(std.mem.allEqual(u8, crop.pixels[start + bytes .. start + crop.row_bytes], 0));
+            }
+        }
+
+        try std.testing.expectError(error.InvalidDimensions, plan.decodeRegion(false, allocator, .{}, null, .{ .x = 1, .y = 0, .width = full.width, .height = 1 }));
+        const cancel: std.atomic.Value(bool) = .init(true);
+        try std.testing.expectError(error.Cancelled, plan.decodeRegion(false, allocator, .{ .cancel = &cancel }, null, region));
+    }
 }

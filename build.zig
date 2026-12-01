@@ -200,19 +200,7 @@ pub fn build(b: *std.Build) !void {
     const install_simd = b.addInstallArtifact(simd, .{});
     b.step("build-simd-probe", "Build research-only RGB16 SIMD comparison").dependOn(&install_simd.step);
 
-    if (b.option([]const u8, "tiff-lib", "Override the Nix libtiff library directory for the research probe") orelse b.graph.environ_map.get("YEKK_TIFF_LIB")) |tiff_lib| {
-        const probe_root = b.createModule(.{ .root_source_file = b.path("src/tiff_probe.zig"), .target = target, .optimize = optimize, .link_libc = true });
-        probe_root.addImport("runtime", services);
-        linkNative(b, probe_root, sdk);
-        probe_root.addLibraryPath(.{ .cwd_relative = tiff_lib });
-        probe_root.linkSystemLibrary("tiff", .{});
-        const probe = b.addExecutable(.{ .name = "yekk-tiff-probe", .root_module = probe_root });
-        const install_probe = b.addInstallArtifact(probe, .{});
-        b.step("build-tiff-probe", "Build the standalone TIFF paging probe for process memory measurement").dependOn(&install_probe.step);
-        const probe_run = b.addRunArtifact(probe);
-        probe_run.addPassthruArgs();
-        b.step("tiff-probe", "Measure TIFF region decoding (research; no viewer changes)").dependOn(&probe_run.step);
-    }
+    addTiffProbe(b, tiff, sdk);
 }
 
 fn buildLinux(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, portable: bool, raster: *std.Build.Module) !void {
@@ -222,6 +210,7 @@ fn buildLinux(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     services.addImport("system", system);
     const source = sourceModule(b, target, optimize, system, services, raster);
     const tiff = try tiffModule(b, target, optimize, system, services, portable, raster, source);
+    addTiffProbe(b, tiff, null);
     const pnm = pnmModule(b, target, optimize, source, raster, tiff.import_table.get("pixel_storage").?, tiff.import_table.get("parallel").?);
     const png = try pngModule(b, target, optimize, source, raster, tiff.import_table.get("pixel_storage").?, portable);
     const runtime_options = b.addOptions();
@@ -422,6 +411,22 @@ fn tiffModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     // Standalone decoder tests need libtiff's private archive dependencies too.
     if (portable) try linkLinuxLibraries(b, module, true, b.run(&.{ "pkg-config", "--static", "--libs-only-L", "--libs-only-l", "libtiff-4" })) else module.linkSystemLibrary("tiff", .{ .use_pkg_config = .no });
     return module;
+}
+
+fn addTiffProbe(b: *std.Build, tiff: *std.Build.Module, sdk: ?[]const u8) void {
+    const root = b.createModule(.{ .root_source_file = b.path("src/tiff_probe.zig"), .target = tiff.resolved_target, .optimize = tiff.optimize, .link_libc = true });
+    root.addImport("tiff_pixels", tiff);
+    for ([_][]const u8{ "system", "runtime", "tiff_bindings" }) |name| root.addImport(name, tiff.import_table.get(name).?);
+    if (sdk) |path| linkNative(b, root, path);
+    if (b.option([]const u8, "tiff-lib", "Override the libtiff library directory for the research probe")) |path| {
+        root.addLibraryPath(.{ .cwd_relative = path });
+    }
+    const probe = b.addExecutable(.{ .name = "yekk-tiff-probe", .root_module = root });
+    if (sdk == null) linuxLibC(b, probe);
+    b.step("build-tiff-probe", "Build the standalone TIFF region benchmark").dependOn(&b.addInstallArtifact(probe, .{}).step);
+    const run = b.addRunArtifact(probe);
+    run.addPassthruArgs();
+    b.step("tiff-probe", "Measure TIFF region decoding").dependOn(&run.step);
 }
 
 fn sourceModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, system: *std.Build.Module, services: *std.Build.Module, raster: *std.Build.Module) *std.Build.Module {

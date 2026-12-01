@@ -6,7 +6,8 @@ the window. Available memory, checked sizes and native API constraints limit loa
 
 **Region decoding** reads and decodes only the source regions needed for a view.
 **Image paging** manages which decoded regions remain in memory.
-Neither is implemented in Yekk yet. The requirements below describe a future backend.
+The shared TIFF decoder can read a rectangle for the benchmark below.
+The viewer still uses full-image decoding.
 
 ## File layout determines decode work
 
@@ -47,19 +48,40 @@ repeated pans, decoded bytes, rendering and upload. Returning to a block still i
 memory must need no new decoding. Check pixels, block edges, orientation, color
 profiles, alpha, invalid offsets and cancellation.
 
-## TIFF probe
+## TIFF benchmark
 
-The macOS probe compares TIFF block reads with ImageIO using synthetic RGB16 data.
-RGB16 stores 16 bits for each red, green and blue sample.
+The probe compares a centered 2048×1536 region with a full decode using the
+same TIFF decoder. It uses 16-bit RGB TIFFs with top-left orientation.
+An RGB16 pixel stores 16 bits for each red, green and blue sample.
 
 ```sh
 nix develop path:.
-zig build tiff-probe -Doptimize=ReleaseFast -- generate /tmp/yekk-tiled.tif tiles
-zig build tiff-probe -Doptimize=ReleaseFast -- blocks-cached /tmp/yekk-tiled.tif --verify-synthetic
+zig build build-tiff-probe -Doptimize=ReleaseFast
+./zig-out/bin/yekk-tiff-probe full scan.tif 8
+./zig-out/bin/yekk-tiff-probe region scan.tif 8
+./zig-out/bin/yekk-tiff-probe region-verify scan.tif 8
+./zig-out/bin/yekk-tiff-probe blocks-cached scan.tif
 ```
 
-Generation refuses to overwrite files. Other layouts are `strips` and
-`single-strip`. Modes include `blocks`, `imageio-preview` and `imageio-full`.
-`--verify-synthetic` checks decoded samples against the generated reference pattern.
-Fixed cache and temporary-buffer limits apply only to this probe.
+`region-verify` compares every output pixel with the matching part of a full
+decode. `blocks-cached` follows a fixed sequence of pans and holds every
+intersecting strip or tile in memory for that sequence.
+
+These are the minimum times from 16 runs of each mode per scan, with eight
+workers and warm file data. Timing includes opening the file and writing the
+decoded pixels. Each region output matched the corresponding full decode.
+
+| Test system | RGB16 film scan | Full decode | Region decode | Strips decoded for region |
+| --- | --- | ---: | ---: | ---: |
+| Apple Silicon macOS | 9153×6230 | 119 ms | 32 ms | 22 of 82 |
+| Apple Silicon macOS | 17151×13958 | 465 ms | 52 ms | 39 of 349 |
+| x86_64 Linux | 9153×6230 | 111 ms | 28 ms | 22 of 82 |
+
+Return pans in the block cache probe required zero new strip decodes. Both
+scans store one resolution. A fit-to-window view still needs data from across
+the source image. These timings stop before rendering and display.
+
+For synthetic checks, run `generate NEW_FILE tiles` followed by
+`blocks-cached NEW_FILE --verify-synthetic`. Other layouts are `strips` and
+`single-strip`. The generator refuses to overwrite existing files.
 See [benchmarking](validation.md#benchmarking-and-profiling).
