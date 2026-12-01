@@ -204,6 +204,31 @@ with tempfile.TemporaryDirectory(prefix='yekk-native-desktop-') as temporary:
         special = folder/"film '100%\n雪.png"
         special.symlink_to(root/'tests/fixtures/alpha.content')
         phase = [0]
+        directory = folder/'directory-refresh'
+        directory.mkdir()
+        last = directory/'frame10.png'
+        added = directory/'frame2.png'
+        last.write_bytes((root/'tests/fixtures/alpha.content').read_bytes())
+
+        def directory_refresh(text, visible):
+            last_window = next((identifier for identifier, name in visible.items() if name.startswith(str(last))), None)
+            added_window = next((identifier for identifier, name in visible.items() if name.startswith(str(added))), None)
+            if phase[0] == 0 and last_window and 'VIEW index=0 count=1 id=0 ' in text:
+                added.write_bytes(last.read_bytes())
+                phase[0] = 1
+            elif phase[0] == 1 and last_window and 'VIEW index=1 count=2 id=0 ' in text:
+                key(last_window, 'Left')
+                phase[0] = 2
+            elif phase[0] == 2 and added_window and 'VIEW index=0 count=2 id=1 ' in text:
+                added.unlink()
+                phase[0] = 3
+            elif phase[0] == 3 and last_window and text.count('VIEW index=0 count=1 id=0 ') >= 2:
+                key(last_window, 'q')
+                phase[0] = 4
+
+        exercise('directory refresh keeps the selected image and sorts new files',
+                 ['--reload', '0.25', '--sort', 'filename', '--version-sort', directory], directory_refresh, 4, prefetch=True)
+        phase[0] = 0
         chooser_next_input = [0.0]
         def chooser(text, visible):
             viewers = {identifier:name for identifier,name in visible.items() if name.startswith(str(first)) or name.startswith(str(second))}

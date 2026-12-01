@@ -215,6 +215,7 @@ const Config = struct {
     paths: [catalog.capacity][:0]const u8 = undefined,
     count: usize = 0,
     catalog_options: catalog.Options = .{},
+    reload_directory: bool = false,
     fullscreen: bool = false,
     borderless: bool = false,
     software: bool = false,
@@ -258,6 +259,10 @@ const State = struct {
     context: ?*native.Window = null,
     config: Config = .{},
     catalog: catalog.Catalog = .{},
+    directory_refresh: catalog.DirectoryRefresh = undefined,
+    directory_ready: std.atomic.Value(bool) = .init(false),
+    directory_slots: std.atomic.Value(usize) = .init(0),
+    directory_hidden: std.StaticBitSet(catalog.capacity) = .empty,
     gallery: contact_sheet.Gallery = .{},
     sheet_preview: native.Frame = .{},
     entries: [catalog.capacity]Entry = @splat(.{}),
@@ -302,6 +307,9 @@ const State = struct {
     hook_remove: ?usize = null,
     hook_revision: u64 = 0,
     controller_ready: std.atomic.Value(bool) = .init(false),
+    fn entryCount(self: *const State) usize {
+        return @max(self.catalog.count, self.directory_slots.load(.acquire));
+    }
     fn getRequest(self: *State) Request {
         self.lock.lock();
         defer self.lock.unlock();
@@ -398,6 +406,7 @@ fn parse(state: *State, arguments: input.Arguments, filelist_data: *input.Fileli
     cfg.draw_actions = common.draw_actions;
     cfg.draw_filename = common.draw_filename;
     cfg.aggressive = common.aggressive;
+    cfg.reload_directory = common.reload_directory;
     cfg.paused = if (common.slideshow) |slideshow| slideshow.paused else false;
     cfg.initial_zoom = common.zoom;
     state.request.view = .initial(cfg.settings.fit, common.zoom);
@@ -460,7 +469,7 @@ fn decodeScheduled(path: [:0]const u8, allocator: std.mem.Allocator, load_option
     return image;
 }
 fn reclaim(state: *State, protected: usize) void {
-    for (state.entries[0..state.catalog.count], 0..) |*entry, entry_index| {
+    for (state.entries[0..state.entryCount()], 0..) |*entry, entry_index| {
         if (!@import("cache.zig").reclaim(.{ .state = .ready }, .critical, entry_index == protected, false)) continue;
         state.lock.lock();
         const image = entry.image;
@@ -573,6 +582,12 @@ fn index(state: *State) !void {
     state.catalog.probe = catalogInfo;
     state.catalog.validate = catalogValidate;
     try state.catalog.build(state.config.paths[0..state.config.count], state.config.catalog_options);
+    if (state.config.reload_directory and state.config.filelist == null and state.config.sheet.mode == .viewer and
+        !state.config.multiwindow)
+    {
+        state.directory_refresh = .{};
+        state.directory_refresh.configure(state.config.paths[0..state.config.count], state.config.catalog_options);
+    }
     if (state.config.listing == .none and state.config.wallpaper == null and !state.config.benchmark and (state.config.sheet.mode != .viewer or state.config.sheet.output_only)) {
         var opts = state.config.sheet;
         opts.font = state.config.text.font;
@@ -621,11 +636,17 @@ fn watchWorker(state: *State) void {
             const request = state.getRequest();
             if (request.watch and runtime.now() >= watch_at) {
                 watched(state, request.index);
-                for (0..@min(8, state.catalog.count)) |_| {
+                for (0..@min(8, state.entryCount())) |_| {
                     if (cursor != request.index) watched(state, cursor);
-                    cursor = (cursor + 1) % state.catalog.count;
+                    cursor = (cursor + 1) % state.entryCount();
                 }
                 watch_at = runtime.now() + request.watch_seconds;
+                if (state.directory_refresh.inputs != .disabled and !state.directory_ready.load(.acquire)) {
+                    if (state.directory_refresh.scan(&state.catalog, state.entryCount(), state.config.catalog_options) catch false) {
+                        state.directory_ready.store(true, .release);
+                        native.input.wake();
+                    }
+                }
             }
         }
         _ = posix.poll(null, 0, 20);
@@ -634,12 +655,12 @@ fn watchWorker(state: *State) void {
 fn saveFilelist(state: *State) !void {
     const destination = state.config.filelist orelse return;
     if (state.gallery.layout != null) return state.gallery.saveFilelist(destination, &state.catalog);
-    if (state.config.multiwindow) return input.save(destination, state.catalog.entries[0..state.catalog.count], null);
+    if (state.config.multiwindow) return input.save(destination, state.catalog.entries[0..state.entryCount()], null);
     if (!state.controller_ready.load(.acquire)) {
         var request = state.request;
-        state.controller.start(state.catalog.count, request.index, &request);
+        state.controller.start(state.entryCount(), request.index, &request);
     }
-    try input.save(destination, state.catalog.entries[0..state.catalog.count], state.controller.order[0..state.controller.count]);
+    try input.save(destination, state.catalog.entries[0..state.entryCount()], state.controller.order[0..state.controller.count]);
 }
 // Process-wide decode lanes match the shared native thread pool. Foreground
 // requests take priority; at most one lane may be speculative.
@@ -704,7 +725,7 @@ fn decodeWorker(state: *State) void {
             _ = state.render_reclaimed.fetchAdd(1, .release);
         }
         if (state.removal_pending.swap(false, .acq_rel)) {
-            for (state.entries[0..state.catalog.count], 0..) |*entry, id| {
+            for (state.entries[0..state.entryCount()], 0..) |*entry, id| {
                 if (!state.removed[id].load(.acquire)) continue;
                 state.lock.lock();
                 const retired = entry.image;
@@ -714,7 +735,7 @@ fn decodeWorker(state: *State) void {
                 if (retired) |image| image.destroy();
             }
         }
-        if (state.reload_pending.swap(false, .acq_rel)) for (state.entries[0..state.catalog.count]) |*entry| {
+        if (state.reload_pending.swap(false, .acq_rel)) for (state.entries[0..state.entryCount()]) |*entry| {
             state.lock.lock();
             if (entry.reload) {
                 entry.failed = false;
@@ -752,7 +773,7 @@ fn decodeWorker(state: *State) void {
                 }
             };
             if (target == null and state.config.aggressive) {
-                sweep.configure(.{ .current = request.index, .count = state.catalog.count, .selection = request.selection_serial, .version = selected.version });
+                sweep.configure(.{ .current = request.index, .count = state.entryCount(), .selection = request.selection_serial, .version = selected.version });
                 if (sweep.ready(now)) {
                     // File-list IDs stay fixed even when visible order changes.
                     // Immediate visible neighbours above always have priority.
@@ -1103,7 +1124,7 @@ fn executeHook(state: *State, job: *HookJob) !commands.Result {
             job.snapshot.height = metadata.height;
         }
     }
-    const paths: execution.Paths = if (job.kind == .thumbnail) .{ .entries = .{ .entries = state.catalog.entries[0..state.gallery.original_count], .first = state.gallery.original_first } } else .{ .entries = .{ .entries = state.catalog.entries[0..state.catalog.count], .order = job.order[0..job.count] } };
+    const paths: execution.Paths = if (job.kind == .thumbnail) .{ .entries = .{ .entries = state.catalog.entries[0..state.gallery.original_count], .first = state.gallery.original_first } } else .{ .entries = .{ .entries = state.catalog.entries[0..state.entryCount()], .order = job.order[0..job.count] } };
     return execution.run(&command, job.template, job.snapshot, paths, &state.stop);
 }
 
@@ -1238,8 +1259,57 @@ fn makeOverlay(state: *State, request: *Request, notice: []const u8) void {
     if (notice.len > 0) overlayText(request, "{s}\n", .{notice});
 }
 fn markRemoved(state: *State, id: usize) void {
+    state.directory_hidden.set(id);
     state.removed[id].store(true, .release);
     state.removal_pending.store(true, .release);
+}
+fn applyDirectoryRefresh(state: *State, ui: *Ui) UiEffect {
+    if (!state.directory_ready.load(.acquire) or !state.lock.tryLock()) return .idle;
+    defer state.directory_ready.store(false, .release);
+    defer state.lock.unlock();
+    const refresh = &state.directory_refresh;
+    const model = &state.controller;
+    var present: std.StaticBitSet(catalog.capacity) = .empty;
+    for (refresh.order[0..refresh.count]) |id| present.set(id);
+    for (model.order[0..model.count]) |id| {
+        if (!present.isSet(id)) {
+            state.removed[id].store(true, .release);
+            state.removal_pending.store(true, .release);
+        }
+    }
+
+    const selected = ui.request.index;
+    var position: ?usize = null;
+    var count: usize = 0;
+    var changed = false;
+    for (refresh.order[0..refresh.count]) |id| {
+        if (state.directory_hidden.isSet(id)) continue;
+        if (state.removed[id].swap(false, .acq_rel)) {
+            state.entries[id].refreshing = true;
+            state.entries[id].failed = false;
+            state.entries[id].prefetch_estimate = null;
+        }
+        changed = changed or count >= model.count or model.order[count] != id;
+        if (id == selected) position = count;
+        model.order[count] = id;
+        count += 1;
+    }
+    state.directory_slots.store(refresh.total, .release);
+    if (!changed and count == model.count) return .idle;
+    model.count = count;
+    if (count == 0) return .close;
+    if (position) |current| {
+        model.position = current;
+        model.selection_serial += 1;
+        model.neighbors(&ui.request);
+        ui.request.revision += 1;
+    } else {
+        model.shown_index = null;
+        _ = model.select(@min(model.position, count - 1), &ui.request);
+    }
+    ui.dirty = true;
+    state.changed.notify();
+    return .idle;
 }
 // Each window has reusable startup storage. Its coordinator owns worker joins
 // and retirement. During handoff the UI touches only Life.
@@ -1280,7 +1350,11 @@ const Life = struct {
 };
 
 fn initialize(state: *State) void {
-    @memset(std.mem.asBytes(state), 0);
+    const bytes = std.mem.asBytes(state);
+    const refresh_offset = @offsetOf(State, "directory_refresh");
+    @memset(bytes[0..refresh_offset], 0);
+    @memset(bytes[refresh_offset + @sizeOf(catalog.DirectoryRefresh) ..], 0);
+    state.directory_refresh.inputs = .disabled;
     state.config = .{};
     state.catalog.cancel = null;
     state.catalog.selected = null;
@@ -1441,7 +1515,7 @@ fn refreshText(state: *State, ui: *Ui) void {
         return;
     };
     if (displayedText(state, ui) != null) return;
-    _ = state.text_work.submit(.{ .key = key, .path = state.catalog.entries[key.index].path, .snapshot = displaySnapshot(state, ui, ui.request.view), .options = ui.text }, state.catalog.entries[0..state.catalog.count], state.controller.order[0..state.controller.count]);
+    _ = state.text_work.submit(.{ .key = key, .path = state.catalog.entries[key.index].path, .snapshot = displaySnapshot(state, ui, ui.request.view), .options = ui.text }, state.catalog.entries[0..state.entryCount()], state.controller.order[0..state.controller.count]);
 }
 fn editCaption(state: *State, ui: *Ui) void {
     if (ui.text.caption_dir == null or state.caption_write.busy()) return;
@@ -1532,12 +1606,13 @@ fn sessionTick(state: *State, life: *Life, ui: *Ui, incoming: native.Event) !UiE
             ui.request.height = height;
             ui.request.revision += 1;
         }
-        state.controller.start(if (state.config.multiwindow) 1 else state.catalog.count, ui.request.index, &ui.request);
-        if (state.config.recovery_test and state.catalog.count < 2) return error.RecoveryTestNeedsTwoImages;
+        state.controller.start(if (state.config.multiwindow) 1 else state.entryCount(), ui.request.index, &ui.request);
+        if (state.config.recovery_test and state.entryCount() < 2) return error.RecoveryTestNeedsTwoImages;
         state.controller_ready.store(true, .release);
         ui.ready = true;
         ui.dirty = true;
     }
+    if (ui.ready and applyDirectoryRefresh(state, ui) == .close) return .close;
     if (ui.ready) {
         var effect: controls.Effect = .{};
         if (event.kind == 13) state.controller.held_advance.release(event.key_code);
@@ -1637,7 +1712,7 @@ fn sessionTick(state: *State, life: *Life, ui: *Ui, incoming: native.Event) !UiE
             }
         }
         if (menu_action) |action| {
-            effect = state.controller.apply(action, &ui.request, state.catalog.entries[0..state.catalog.count], runtime.now());
+            effect = state.controller.apply(action, &ui.request, state.catalog.entries[0..state.entryCount()], runtime.now());
             effect.changed = true;
         }
         if (event.kind == 2 and event.key > 0 and event.key <= 65535) {
@@ -1648,11 +1723,11 @@ fn sessionTick(state: *State, life: *Life, ui: *Ui, incoming: native.Event) !UiE
                         state.controller.held_advance.repeat(event.key_code, direction);
                     } else {
                         state.controller.held_advance.press(event.key_code, direction);
-                        effect = state.controller.apply(action, &ui.request, state.catalog.entries[0..state.catalog.count], runtime.now());
+                        effect = state.controller.apply(action, &ui.request, state.catalog.entries[0..state.entryCount()], runtime.now());
                     }
                 } else {
                     if (!event.repeated) state.controller.held_advance.cancel();
-                    effect = state.controller.apply(action, &ui.request, state.catalog.entries[0..state.catalog.count], runtime.now());
+                    effect = state.controller.apply(action, &ui.request, state.catalog.entries[0..state.entryCount()], runtime.now());
                 }
             } else if (!event.repeated) state.controller.held_advance.cancel();
             if (state.config.test_keys != null) effect.changed = true;
@@ -1672,7 +1747,7 @@ fn sessionTick(state: *State, life: *Life, ui: *Ui, incoming: native.Event) !UiE
                         }
                     }
                 } else effect = state.controller.step(state.controller.settings.tap_zones and event.x < @as(f32, @floatFromInt(ui.request.width)) / 2, false, &ui.request);
-            } else if (event.key == 2) effect = state.controller.apply(.actual, &ui.request, state.catalog.entries[0..state.catalog.count], runtime.now());
+            } else if (event.key == 2) effect = state.controller.apply(.actual, &ui.request, state.catalog.entries[0..state.entryCount()], runtime.now());
         }
         if (event.kind == 12) ui.ignore_click = false;
         if (event.kind == 9) {
@@ -1769,7 +1844,7 @@ fn sessionTick(state: *State, life: *Life, ui: *Ui, incoming: native.Event) !UiE
                     if (state.gallery.layout != null) {
                         ui.notice_text = "File list export is unavailable in contact sheet modes";
                         effect.changed = true;
-                    } else _ = state.filelist_export.queue(state.catalog.entries[0..state.catalog.count], state.controller.order[0..state.controller.count]);
+                    } else _ = state.filelist_export.queue(state.catalog.entries[0..state.entryCount()], state.controller.order[0..state.controller.count]);
                 },
                 .resize_window => {
                     if (ui.base_width > 0) native.window.resizeImage(@intFromFloat(ui.source.width), @intFromFloat(ui.source.height), !state.controller.settings.no_screen_clip);

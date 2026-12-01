@@ -1,4 +1,4 @@
-//! One startup-owned catalog. Build only on the indexing worker; publish once.
+//! Startup-owned catalog storage. Workers index paths before the viewer publishes them.
 const std = @import("std");
 const c = @import("system");
 const runtime = @import("runtime");
@@ -63,6 +63,7 @@ pub const Options = struct {
     preload: bool = false,
     quiet: bool = false,
     verbose: bool = false,
+    skip_missing: bool = false,
 
     pub fn needsInfo(self: Options) bool {
         return self.minimum.width != 0 or self.minimum.height != 0 or
@@ -121,6 +122,7 @@ pub const Catalog = struct {
             var resolved: [4096]u8 = undefined;
             var st: c.struct_stat = undefined;
             if (files.stat(input.ptr, &st) != 0) {
+                if (options.skip_missing and (runtime.errno().* == c.ENOENT or runtime.errno().* == c.ENOTDIR)) continue;
                 if (!options.report_paths) return error.PathNotReadable;
                 if (!options.quiet) diagnosePath("yekk: cannot read ", input);
                 continue;
@@ -258,6 +260,175 @@ pub const Catalog = struct {
         if (options.sort != .none) std.mem.sort(Entry, self.entries[start..self.count], Sort.natural, less);
     }
 };
+
+/// A refreshed order refers to permanent catalog slots. Existing paths and
+/// their cache keys stay valid while decode and render workers use them.
+pub const DirectoryRefresh = struct {
+    inputs: union(enum) { disabled, paths: []const [:0]const u8, browse_parent: usize } = .disabled,
+    root: [4096:0]u8 = undefined,
+    scratch: Catalog = .{},
+    lookup: [capacity]usize = undefined,
+    order: [capacity]usize = undefined,
+    total: usize = 0,
+    count: usize = 0,
+    previous_order: [capacity]usize = undefined,
+
+    pub fn configure(self: *DirectoryRefresh, paths: []const [:0]const u8, options: Options) void {
+        for (paths) |path| {
+            var info: c.struct_stat = undefined;
+            if (files.stat(path.ptr, &info) == 0 and info.st_mode & c.S_IFMT == c.S_IFDIR) {
+                self.inputs = .{ .paths = paths };
+                return;
+            }
+        }
+        if (!options.browse or paths.len != 1) return;
+        const path = std.fs.path.dirname(paths[0]) orelse ".";
+        if (path.len == 0 or path.len >= self.root.len) return;
+        var raw: [4096:0]u8 = undefined;
+        @memcpy(raw[0..path.len], path);
+        raw[path.len] = 0;
+        var info: c.struct_stat = undefined;
+        if (files.stat(&raw, &info) != 0 or info.st_mode & c.S_IFMT != c.S_IFDIR) return;
+        if (c.realpath(&raw, &self.root) == null) return;
+        self.inputs = .{ .browse_parent = std.mem.len(@as([*:0]const u8, &self.root)) };
+    }
+    pub fn scan(self: *DirectoryRefresh, stable: *Catalog, known: usize, options: Options) !bool {
+        std.debug.assert(known <= capacity);
+        var browse: [1][:0]const u8 = undefined;
+        const paths = switch (self.inputs) {
+            .disabled => return false,
+            .paths => |paths| paths,
+            .browse_parent => |len| paths: {
+                browse[0] = self.root[0..len :0];
+                break :paths &browse;
+            },
+        };
+        self.scratch.count = 0;
+        self.scratch.used = 0;
+        self.scratch.info_ready = false;
+        self.scratch.cancel = stable.cancel;
+        self.scratch.probe = stable.probe;
+        self.scratch.validate = stable.validate;
+        var scanning = options;
+        scanning.browse = false;
+        scanning.start_at = null;
+        scanning.preload = false;
+        scanning.shuffle = false;
+        scanning.verbose = false;
+        scanning.skip_missing = true;
+        self.scratch.build(paths, scanning) catch |err| switch (err) {
+            error.NoImagesFound => {},
+            else => return err,
+        };
+
+        const identities = stable.entries[0..known];
+        for (self.lookup[0..known], 0..) |*id, i| id.* = i;
+        std.mem.sortUnstable(usize, self.lookup[0..known], identities, struct {
+            fn less(entries: []Entry, lhs: usize, rhs: usize) bool {
+                return switch (std.mem.order(u8, entries[lhs].path, entries[rhs].path)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => lhs < rhs,
+                };
+            }
+        }.less);
+        const used = stable.used;
+        errdefer stable.used = used;
+        var total = known;
+        var count: usize = 0;
+        var claimed: std.StaticBitSet(capacity) = .empty;
+        for (self.scratch.entries[0..self.scratch.count]) |incoming| {
+            if (slotForPath(identities, self.lookup[0..known], incoming.path, &claimed)) |existing| {
+                self.order[count] = existing;
+                count += 1;
+                continue;
+            }
+            if (options.preload) {
+                const validate = stable.validate orelse return error.MetadataUnavailable;
+                if (!try validate(incoming.path, stable.cancel)) continue;
+            }
+            if (total == capacity) return error.CatalogCapacityExceeded;
+            var entry = incoming;
+            entry.id = total;
+            entry.path = try stable.storePath(incoming.path);
+            entry.label = if (incoming.label) |label| try stable.storePath(label) else null;
+            stable.entries[total] = entry;
+            self.order[count] = total;
+            count += 1;
+            total += 1;
+        }
+        // The first catalog assigned slots in its randomized order. Preserve
+        // that order across rescans and append newly discovered paths.
+        const new_order = self.order[0..count];
+        if (options.shuffle) std.mem.sortUnstable(usize, new_order, {}, std.sort.asc(usize));
+        if (self.total == total and std.mem.eql(usize, self.previous_order[0..self.count], new_order)) return false;
+        self.total = total;
+        self.count = count;
+        @memcpy(self.previous_order[0..count], new_order);
+        return true;
+    }
+
+    fn slotForPath(entries: []const Entry, lookup: []const usize, path: []const u8, claimed: *std.StaticBitSet(capacity)) ?usize {
+        var low: usize = 0;
+        var high = lookup.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const slot = lookup[middle];
+            if (std.mem.lessThan(u8, entries[slot].path, path)) low = middle + 1 else high = middle;
+        }
+        for (lookup[low..]) |slot| {
+            if (!std.mem.eql(u8, entries[slot].path, path)) break;
+            if (claimed.isSet(slot)) continue;
+            claimed.set(slot);
+            return slot;
+        }
+        return null;
+    }
+};
+
+test "directory refresh adds and removes paths without moving existing catalog slots" {
+    var folder: ["/tmp/yekk-directory-XXXXXX".len:0]u8 = "/tmp/yekk-directory-XXXXXX".*;
+    try std.testing.expect(c.mkdtemp(&folder) != null);
+    defer _ = c.rmdir(&folder);
+    const path = folder[0..folder.len :0];
+    var first_buffer: [128]u8 = undefined;
+    var second_buffer: [128]u8 = undefined;
+    const first = try std.fmt.bufPrintSentinel(&first_buffer, "{s}/frame10.png", .{path}, 0);
+    const second = try std.fmt.bufPrintSentinel(&second_buffer, "{s}/frame2.png", .{path}, 0);
+    const touch = struct {
+        fn file(name: [:0]const u8) !void {
+            const fd = c.open(name.ptr, c.O_WRONLY | c.O_CREAT, @as(c.mode_t, 0o600));
+            try std.testing.expect(fd >= 0);
+            _ = c.close(fd);
+        }
+    }.file;
+    try touch(first);
+    defer _ = c.unlink(first.ptr);
+    defer _ = c.unlink(second.ptr);
+    const allocator = std.testing.allocator;
+    const stable = try allocator.create(Catalog);
+    defer allocator.destroy(stable);
+    stable.* = .{};
+    try stable.build(&.{path}, .{});
+    const original_path = stable.entries[0].path;
+    const refresh = try allocator.create(DirectoryRefresh);
+    defer allocator.destroy(refresh);
+    refresh.* = .{};
+    const paths = [_][:0]const u8{path};
+    refresh.configure(&paths, .{});
+    try std.testing.expect(refresh.inputs != .disabled);
+    try touch(second);
+    try std.testing.expect(try refresh.scan(stable, stable.count, .{}));
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, refresh.order[0..refresh.count]);
+    try std.testing.expectEqual(@intFromPtr(original_path.ptr), @intFromPtr(stable.entries[0].path.ptr));
+    try std.testing.expect(!(try refresh.scan(stable, refresh.total, .{})));
+    try std.testing.expectEqual(@as(c_int, 0), c.unlink(first.ptr));
+    try std.testing.expect(try refresh.scan(stable, refresh.total, .{}));
+    try std.testing.expectEqualSlices(usize, &.{1}, refresh.order[0..refresh.count]);
+    try touch(first);
+    try std.testing.expect(try refresh.scan(stable, refresh.total, .{}));
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, refresh.order[0..refresh.count]);
+}
 
 fn diagnosePath(prefix: []const u8, path: []const u8) void {
     var line: [8192]u8 = undefined;

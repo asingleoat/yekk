@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `--reload` rescans open directories and updates the image order. The viewer
+  keeps the selected image while it is still on the list.
+- Decode supported RGB PNGs faster with less temporary memory.
+
 ## 0.2.6 — 2026-11-24
 
 - Add feh-compatible list output, image decode checks, sort options, and

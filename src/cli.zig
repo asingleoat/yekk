@@ -44,6 +44,7 @@ pub const Options = struct {
     background: ?union(enum) { default, checks, color: [3]u8 } = null,
     scroll_step: ?f64 = null,
     reload_seconds: ?f64 = null,
+    reload_directory: bool = false,
 
     fit: ?core.ScaleMode = null,
     auto_zoom: bool = false,
@@ -181,6 +182,7 @@ pub const Options = struct {
             self.scroll_step = @floatFromInt(step);
         } else if (std.mem.eql(u8, name, "auto-reload")) {
             self.reload_seconds = 1;
+            self.reload_directory = false;
         } else if (std.mem.eql(u8, name, "cycle-once")) {
             self.on_last = .quit;
         } else if (std.mem.eql(u8, name, "quiet")) {
@@ -254,6 +256,7 @@ pub const Options = struct {
             const seconds = try std.fmt.parseFloat(f64, value);
             if (!std.math.isFinite(seconds) or seconds < 0 or seconds > 31536000) return error.InvalidInterval;
             self.reload_seconds = seconds;
+            self.reload_directory = seconds > 0;
         } else if (std.mem.eql(u8, name, "zoom-step")) {
             const percent = try std.fmt.parseFloat(f64, value);
             if (!std.math.isFinite(percent) or percent <= 0 or percent > 10000) return error.InvalidZoom;

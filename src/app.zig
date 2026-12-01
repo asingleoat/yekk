@@ -151,6 +151,11 @@ const State = struct {
     slot: usize = 0,
     native_inputs: O = nil,
     catalog: catalog.Catalog = .{},
+    directory_refresh: catalog.DirectoryRefresh = undefined,
+    directory_order: [catalog.capacity]Entry = undefined,
+    directory_slots: usize = 0,
+    directory_ready: bool = false,
+    directory_hidden: std.StaticBitSet(catalog.capacity) = .empty,
     gallery: contact_sheet.Gallery = .{},
     sheet_preview: ?n.Ref = null,
     sheet_preview_queued: std.atomic.Value(bool) = .init(false),
@@ -335,6 +340,8 @@ fn initState(state: *State, slot: usize, limits: decoder.Limits) void {
     inline for (@typeInfo(State).@"struct".field_names) |name| {
         if (comptime !std.mem.eql(u8, name, "catalog") and
             !std.mem.eql(u8, name, "input") and
+            !std.mem.eql(u8, name, "directory_refresh") and
+            !std.mem.eql(u8, name, "directory_order") and
             !std.mem.eql(u8, name, "hook_paths") and
             !std.mem.eql(u8, name, "initial") and
             !std.mem.eql(u8, name, "positions") and
@@ -354,6 +361,7 @@ fn initState(state: *State, slot: usize, limits: decoder.Limits) void {
     state.limits = limits;
     state.started = n.now();
     state.catalog.random = .init(@bitCast(state.started));
+    state.directory_refresh.inputs = .disabled;
 }
 // Native callbacks select their owning window. Every background handoff carries
 // its session explicitly and establishes its own thread-local context.
@@ -1337,6 +1345,12 @@ fn indexWorker(context: ?*anyopaque) callconv(.c) void {
     s.catalog.build(s.input[0..s.input_count], s.options) catch |err| {
         s.index_failure = err;
     };
+    if (s.index_failure == null and s.cli.reload_directory and s.cli.filelist == null and
+        s.cli.sheet.mode == .viewer and !s.cli.multiwindow)
+    {
+        s.directory_refresh = .{};
+        s.directory_refresh.configure(s.input[0..s.input_count], s.options);
+    }
     if (s.index_failure == null and s.cli.sheet.mode != .viewer) {
         buildContactSheet() catch |err| {
             s.index_failure = err;
@@ -1392,6 +1406,11 @@ fn indexReady(context: ?*anyopaque) callconv(.c) void {
     }
     applySettings();
     s.entries = s.catalog.entries[0..s.catalog.count];
+    if (s.directory_refresh.inputs != .disabled) {
+        s.directory_slots = s.catalog.count;
+        @memcpy(s.directory_order[0..s.entries.len], s.entries);
+        s.entries = s.directory_order[0..s.entries.len];
+    }
     for (s.entries, 0..) |e, i| {
         s.positions[e.id] = i;
         if (s.cached[e.id].image != null) s.stamps[e.id] = s.cached[e.id].stamp;
@@ -1611,7 +1630,7 @@ fn tick(self: objc.c.id, _: objc.c.SEL, _: objc.c.id) callconv(.c) void {
                 s.watch.count += 1;
             }
         }
-        if (s.watch.count > 0) {
+        if (s.watch.count > 0 or s.directory_refresh.inputs != .disabled) {
             s.watch.busy = true;
             n.dispatch_async_f(n.dispatch_get_global_queue(0x11, 0), s, watchWorker);
         }
@@ -1620,7 +1639,10 @@ fn tick(self: objc.c.id, _: objc.c.SEL, _: objc.c.id) callconv(.c) void {
 }
 fn watchWorker(context: ?*anyopaque) callconv(.c) void {
     sessionContext(context);
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
     for (s.watch.items[0..s.watch.count]) |*item| item.stamp = (Stamp.read(item.entry.path) orelse Stamp{});
+    s.directory_ready = if (s.directory_refresh.inputs == .disabled) false else s.directory_refresh.scan(&s.catalog, s.directory_slots, s.options) catch false;
     n.dispatch_async_f(n.dispatch_get_main_queue(), s, watched);
 }
 fn watched(context: ?*anyopaque) callconv(.c) void {
@@ -1636,7 +1658,47 @@ fn watched(context: ?*anyopaque) callconv(.c) void {
             r.failed_version = 0;
         }
     };
+    if (!s.closing and s.directory_ready) {
+        applyDirectoryRefresh();
+        if (s.closing) return;
+    }
     pump();
+}
+fn applyDirectoryRefresh() void {
+    const refresh = &s.directory_refresh;
+    s.directory_slots = refresh.total;
+    const selected = s.desired;
+    const old_position = if (selected) |id| position(id) orelse 0 else 0;
+    var present_ids: std.StaticBitSet(catalog.capacity) = .empty;
+    for (refresh.order[0..refresh.count]) |slot| present_ids.set(s.catalog.entries[slot].id);
+    var count: usize = 0;
+    var changed = false;
+    for (s.entries) |item| {
+        s.positions[item.id] = std.math.maxInt(usize);
+        if (!present_ids.isSet(item.id)) {
+            s.cached[item.id].version += 1;
+            s.cached[item.id].failed_version = 0;
+        }
+    }
+    for (refresh.order[0..refresh.count]) |slot| {
+        const item = s.catalog.entries[slot];
+        if (s.directory_hidden.isSet(item.id)) continue;
+        changed = changed or count >= s.entries.len or s.entries[count].id != item.id;
+        s.directory_order[count] = item;
+        s.positions[item.id] = count;
+        count += 1;
+    }
+    changed = changed or count != s.entries.len;
+    s.entries = s.directory_order[0..count];
+    if (!changed) return;
+    if (count == 0) {
+        close();
+    } else if (selected == null or position(selected.?) == null) {
+        select(@min(old_position, count - 1), false);
+    } else {
+        s.selection_revision += 1;
+        status();
+    }
 }
 fn runHook(number: usize) void {
     if (s.hook.busy) {
@@ -1937,6 +1999,7 @@ fn removeEntry(id: usize) void {
     }
     if (!s.indexed) return;
     const p = position(id) orelse return;
+    if (s.directory_refresh.inputs != .disabled) s.directory_hidden.set(id);
     s.positions[id] = std.math.maxInt(usize);
     std.mem.copyForwards(Entry, s.entries[p .. s.entries.len - 1], s.entries[p + 1 ..]);
     s.entries = s.entries[0 .. s.entries.len - 1];

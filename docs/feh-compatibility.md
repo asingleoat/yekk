@@ -114,10 +114,17 @@ Source watching checks whether the existing image files have changed.
 | `--on-last-slide resume` | Continue the slideshow from the first image. |
 | `--on-last-slide hold` | Pause on the last image. |
 | `--on-last-slide quit` | Close the window after the last image. |
-| `-R SECONDS`, `--reload SECONDS` | Check file changes at this interval. Zero disables watching. |
+| `-R SECONDS`, `--reload SECONDS` | Check for file changes and rescan a directory at this interval. Zero disables watching. |
 
-Watching does not search directories for new files. It keeps the last valid image
-if a replacement file is incomplete or invalid.
+Rescanning applies in the viewer when you open directories or use `--browse`
+on one image. With `--recursive`, it includes subdirectories. New files enter
+the current sort order and removed files leave the list. The viewer keeps the
+selected image if it still exists. When it is removed, the viewer selects the
+image at the same list position if available.
+
+`--watch` checks existing files. With `-f FILE`, `--reload` also checks only
+the existing images. Both options keep the last valid image if a replacement
+file is incomplete or invalid.
 
 ### Text file lists and image information
 
