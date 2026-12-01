@@ -139,11 +139,13 @@ const RenderWork = struct {
     revision: u64,
     cache_epoch: u64,
     prefetch_generation: u64,
+    decode_workers: usize,
 };
 const RenderJob = struct {
     owner: *State = undefined,
     work: ?RenderWork = null,
     surface: ?presentation.Surface = null,
+    failure: ?anyerror = null,
     elapsed_ms: f64 = 0,
 };
 
@@ -235,6 +237,7 @@ const State = struct {
     held_advance: navigation.HeldAdvance = .{},
     advance_display_link: O = nil,
     render_failed_revision: u64 = 0,
+    render_retry_revision: u64 = 0,
     worker_render_ms: f64 = 0,
     worst_native_contents_ms: f64 = 0,
     render_count: usize = 0,
@@ -273,7 +276,7 @@ const State = struct {
     status_queued: bool = false,
     decode_count: usize = 0,
     cache_hits: usize = 0,
-    resident_bytes: usize = 0,
+    cache_bytes: usize = 0,
     smoke_stage: usize = 0,
     smoke_count: usize = 0,
     smoke_failed: bool = false,
@@ -660,10 +663,16 @@ fn rendering(image: *Image) bool {
 }
 fn startRender(wanted: Prepared, intent: RenderIntent) bool {
     if (rendering(wanted.source) or control.active_renders >= 2 or s.release_count >= s.release_queue.len - retirement_headroom) return false;
+    const workers = if (wanted.source.tiff_pages) |pages| @min(
+        pages.max_workers,
+        @min(control.decode_worker_budget - control.active_decode_workers, if (intent == .prefetch) @max(1, control.decode_worker_budget / 2) else control.decode_worker_budget),
+    ) else 0;
+    if (wanted.source.tiff_pages != null and workers == 0) return false;
     for (&s.render_jobs) |*job| if (job.work == null) {
         _ = wanted.source.retain();
-        job.* = .{ .owner = s, .work = .{ .wanted = wanted, .intent = intent, .revision = s.render_revision, .cache_epoch = wanted.source.cache_epoch, .prefetch_generation = s.prefetch_generation } };
+        job.* = .{ .owner = s, .work = .{ .wanted = wanted, .intent = intent, .revision = s.render_revision, .cache_epoch = wanted.source.cache_epoch, .prefetch_generation = s.prefetch_generation, .decode_workers = workers } };
         control.active_renders += 1;
+        control.active_decode_workers += workers;
         if (intent == .prefetch) control.speculative_renders += 1;
         s.render_count += 1;
         n.dispatch_async_f(n.dispatch_get_global_queue(if (intent == .prefetch) 0x11 else 0x19, 0), job, renderWorker);
@@ -724,10 +733,23 @@ fn renderWorker(context: ?*anyopaque) callconv(.c) void {
     const job: *RenderJob = @ptrCast(@alignCast(context.?));
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
-    const wanted = job.work.?.wanted;
+    const work = job.work.?;
+    const wanted = work.wanted;
     const started = n.now();
-    job.surface = root.renderer.prepare(wanted.source, wanted.pixels) catch null;
+    var blocks: usize = 0;
+    job.surface = root.renderer.prepareScheduled(wanted.source, wanted.pixels, .{
+        .workers = work.decode_workers,
+        .cancel = &job.owner.cancel,
+        .blocks = &blocks,
+    }) catch |err| failed: {
+        job.failure = err;
+        break :failed null;
+    };
     job.elapsed_ms = (n.now() - started) * 1000;
+    if (job.owner.cli.benchmark and wanted.source.tiff_pages != null and job.failure == null) {
+        var buffer: [160]u8 = undefined;
+        n.output(1, std.fmt.bufPrint(&buffer, "TIFF_REGION blocks={d} elapsed_ms={d:.3}\n", .{ blocks, job.elapsed_ms }) catch unreachable);
+    }
     n.dispatch_async_f(n.dispatch_get_main_queue(), job, rendered);
 }
 fn rendered(context: ?*anyopaque) callconv(.c) void {
@@ -739,6 +761,7 @@ fn rendered(context: ?*anyopaque) callconv(.c) void {
     const wanted = work.wanted;
     const record = &s.cached[wanted.id];
     control.active_renders -= 1;
+    control.active_decode_workers -= work.decode_workers;
     if (work.intent == .prefetch) control.speculative_renders -= 1;
     s.worker_render_ms += job.elapsed_ms;
     const valid = !s.closing and record.image == wanted.source and record.version == wanted.version and record.image_version == wanted.version;
@@ -750,16 +773,22 @@ fn rendered(context: ?*anyopaque) callconv(.c) void {
         const admit = valid and (needed or wanted.source.cache_epoch == work.cache_epoch) and (needed or work.intent == .foreground or (s.pressure == .normal and !control.memory_recovering));
         if (admit) {
             if (wanted.source.storeSurface(surface, if (needed) s.render_wanted.?.purpose else wanted.purpose)) |old| std.debug.assert(enqueueRetirement(.{ .surface = old.native() }));
-            s.resident_bytes -= record.presentation_bytes;
+            s.cache_bytes -= record.presentation_bytes;
             record.presentation_bytes = wanted.source.presentationBytes();
-            s.resident_bytes += record.presentation_bytes;
+            s.cache_bytes += record.presentation_bytes;
             clearPrepareFailure(wanted.id);
             if (foreground) _ = applyPrepared(wanted, work.revision, surface.native());
         } else std.debug.assert(enqueueRetirement(.{ .surface = surface.native() }));
     } else if (valid) {
         if (foreground) {
-            s.render_failed_revision = work.revision;
-            notice("Cannot prepare image for display", .{});
+            const failure = job.failure orelse error.RenderFailed;
+            if (wanted.source.tiff_pages != null and failure == error.OutOfMemory and s.render_retry_revision != work.revision) {
+                s.render_retry_revision = work.revision;
+                beginMemoryRecovery(wanted.id);
+            } else {
+                s.render_failed_revision = work.revision;
+                notice("Cannot prepare image for display: {s}", .{@errorName(failure)});
+            }
         } else if (work.intent == .prefetch) rememberPrepareFailure(work);
     }
     job.surface = null;
@@ -789,7 +818,7 @@ fn applyPrepared(wanted: Prepared, revision: u64, surface: n.Ref) bool {
         std.debug.assert(enqueueRetirement(.{ .surface = old.native() }));
         if (s.cached[wanted.id].image == wanted.source) {
             s.cached[wanted.id].presentation_bytes -= old.bytes();
-            s.resident_bytes -= old.bytes();
+            s.cache_bytes -= old.bytes();
         }
     };
     const previous_surface = s.presented_surface;
@@ -918,6 +947,19 @@ fn start(job: *Job, id: usize, intent: DecodeIntent) bool {
     job.limits.tiff_workers = workers;
     job.limits.raw_retirement = !memory.debug_enabled;
     job.limits.cancel = &s.cancel;
+    const view = if (s.displayed == id or s.settings.keep_view and s.current != null)
+        s.geometry
+    else
+        core.View.initial(s.settings.fit, s.cli.zoom);
+    if (!job.aggressive and edge == 0 and (view.startsAtDetail(s.cli.zoom) or
+        (s.settings.keep_view and s.current != null and view.scale >= 1)))
+    {
+        const vp = viewport();
+        job.limits.tiff_paging = .{
+            .width = @intFromFloat(@max(1, @min(16384, @round(vp.width)))),
+            .height = @intFromFloat(@max(1, @min(16384, @round(vp.height)))),
+        };
+    }
     s.decode_count += 1;
     control.active_decodes += 1;
     control.active_decode_workers += workers;
@@ -1078,7 +1120,7 @@ fn decoded(context: ?*anyopaque) callconv(.c) void {
     if (job.image) |image| {
         if (!s.closing and r.version == job.version and (!job.prefetch or s.pressure == .normal)) {
             if (r.image) |old| {
-                s.resident_bytes -= old.accountedBytes() + r.presentation_bytes;
+                s.cache_bytes -= old.accountedBytes() + r.presentation_bytes;
                 r.presentation_bytes = 0;
                 std.debug.assert(enqueueRelease(old));
             }
@@ -1089,7 +1131,7 @@ fn decoded(context: ?*anyopaque) callconv(.c) void {
             r.image_version = job.version;
             r.failed_version = 0;
             r.failure = null;
-            s.resident_bytes += image.accountedBytes();
+            s.cache_bytes += image.accountedBytes();
             touch(job.id);
         } else std.debug.assert(enqueueRelease(image));
     } else if (job.aggressive and job.prefetch and isMemoryFailure(job.failure)) {
@@ -1125,7 +1167,7 @@ fn trimPressure() void {
         if (cache.reclaim(.{ .state = .ready, .displayed = s.displayed == id }, pressure, s.desired == id, neighbor)) {
             if (r.image) |image| {
                 std.debug.assert(enqueueRelease(image));
-                s.resident_bytes -= image.accountedBytes() + r.presentation_bytes;
+                s.cache_bytes -= image.accountedBytes() + r.presentation_bytes;
                 r.presentation_bytes = 0;
                 r.image = null;
                 detach(id);
@@ -1563,7 +1605,7 @@ fn updateOverlay() void {
         if (extra) |result| for ([_][]const u8{ result.caption.bytes(), result.camera.bytes(), result.info.bytes() }) |line| {
             if (line.len > 0) append(&buffer, &used, "{s}\n", .{line});
         };
-        if (s.show_info) if (s.current) |image| append(&buffer, &used, "{d} × {d} source · {d} × {d} decoded · {d}-bit\nZoom {d:.1}% · {d}/{d}\nResident cache {d:.1} MiB · {d} decodes · {d} hits\n{s} pressure · watch {any} · keep view {any}\n", .{ image.source_width, image.source_height, image.width, image.height, image.bits_per_component, s.geometry.scale * 100, (position(s.displayed.?) orelse 0) + 1, s.entries.len, @as(f64, @floatFromInt(s.resident_bytes)) / (1024 * 1024), s.decode_count, s.cache_hits, @tagName(s.pressure), s.settings.watch, s.settings.keep_view });
+        if (s.show_info) if (s.current) |image| append(&buffer, &used, "{d} × {d} source · {d} × {d} decoded · {d}-bit\nZoom {d:.1}% · {d}/{d}\nCache storage {d:.1} MiB · {d} decodes · {d} hits\n{s} pressure · watch {any} · keep view {any}\n", .{ image.source_width, image.source_height, image.width, image.height, image.bits_per_component, s.geometry.scale * 100, (position(s.displayed.?) orelse 0) + 1, s.entries.len, @as(f64, @floatFromInt(s.cache_bytes)) / (1024 * 1024), s.decode_count, s.cache_hits, @tagName(s.pressure), s.settings.watch, s.settings.keep_view });
         if (s.show_actions) for (&s.settings.hooks, 0..) |*hook, number| {
             if (hook.len > 0) append(&buffer, &used, "{d}: {s}\n", .{ number, if (hook.title_len > 0) hook.title() else hook.body() });
         };

@@ -250,7 +250,7 @@ pub const Loaded = struct { prefix: *align(64) anyopaque, pixels: Image };
 
 /// The caller's record and decoder pixels share one owned allocation. The
 /// native source owns it until its final reference, including lazy graphs.
-pub const LoadOptions = struct { speculative: bool = false, cancel: ?*const std.atomic.Value(bool) = null };
+pub const LoadOptions = struct { speculative: bool = false, tiff_paging: ?tiff.Paging = null, cancel: ?*const std.atomic.Value(bool) = null };
 fn acquireWorkers(wanted: usize, options: LoadOptions) !usize {
     const desired = @min(wanted, if (options.speculative) @max(1, decode_workers / 2) else decode_workers);
     while (true) {
@@ -262,6 +262,16 @@ fn acquireWorkers(wanted: usize, options: LoadOptions) !usize {
         }
         _ = c.poll(null, 0, 1);
     }
+}
+pub fn fillTiffPages(pages: *tiff.Pages, region: tiff.Region, options: LoadOptions) !usize {
+    const missing = try pages.missing(region);
+    if (missing == 0) return 0;
+    const workers = try acquireWorkers(pages.max_workers, options);
+    defer _ = busy_workers.fetchSub(workers, .release);
+    const bytes = pages.memoryNeeded(missing, workers);
+    try reserveTemporary(bytes);
+    defer releaseTemporary(bytes);
+    return pages.fill(region, workers, options.cancel);
 }
 pub fn reserveTemporary(bytes: u64) error{OutOfMemory}!void {
     const available = availableMemory();
@@ -338,10 +348,15 @@ pub fn loadOpened(prefix_bytes: usize, allocator: std.mem.Allocator, path: [*:0]
             defer _ = busy_workers.fetchSub(workers, .release);
             const width: usize = if (plan.header.orientation >= 5) plan.header.height else plan.header.width;
             const height: usize = if (plan.header.orientation >= 5) plan.header.width else plan.header.height;
+            const options: tiff.Options = .{ .workers = workers, .simd_predictor = true, .raw_retirement = !build_options.debug_allocator, .prefix_bytes = owner_offset + @sizeOf(Owner), .row_alignment = 1, .cancel = load_options.cancel };
+            if (load_options.tiff_paging) |view| if (plan.canPage(view)) {
+                const paged = (try plan.allocatePages(allocator, options)).?;
+                return wrapPixels(paged.decoded, allocator, owner_offset, true, false, paged.pages);
+            };
             const layout = try tiff.storageLayout(width, height, plan.header.scratch_bytes, workers, owner_offset + @sizeOf(Owner), 1, plan.profile.len);
             try reserveTemporary(layout.total);
             defer releaseTemporary(layout.total);
-            const decoded = try plan.decode(false, allocator, .{ .workers = workers, .simd_predictor = true, .raw_retirement = !build_options.debug_allocator, .prefix_bytes = owner_offset + @sizeOf(Owner), .row_alignment = 1, .cancel = load_options.cancel }, null);
+            const decoded = try plan.decode(false, allocator, options, null);
             return wrapDecoded(decoded, allocator, owner_offset);
         }
     };
@@ -387,6 +402,9 @@ fn wrapDecoded(decoded: tiff.Decoded, allocator: std.mem.Allocator, owner_offset
     return wrapDecodedWithAttributes(decoded, allocator, owner_offset, true, false);
 }
 fn wrapDecodedWithAttributes(decoded: tiff.Decoded, allocator: std.mem.Allocator, owner_offset: usize, opaque_source: bool, gray_profile: bool) !Loaded {
+    return wrapPixels(decoded, allocator, owner_offset, opaque_source, gray_profile, null);
+}
+fn wrapPixels(decoded: tiff.Decoded, allocator: std.mem.Allocator, owner_offset: usize, opaque_source: bool, gray_profile: bool, pages: ?*tiff.Pages) !Loaded {
     var owned = true;
     errdefer if (owned) decoded.deinit();
     if (decoded.order != .rgba) return error.NativeImageFailed;
@@ -402,8 +420,8 @@ fn wrapDecodedWithAttributes(decoded: tiff.Decoded, allocator: std.mem.Allocator
         c.vips_image_set_int(resident, "yekk-native-profile", 1);
         c.vips_image_set_int(resident, "yekk-gray-profile", @intFromBool(gray_profile));
     }
-    _ = decoded.reclaimScratch();
-    return .{ .prefix = @ptrCast(decoded.slab.ptr), .pixels = .{ .image = resident, .width = decoded.width, .height = decoded.height, .bits = decoded.bits_per_component, .bytes = decoded.pixels.len, .opaque_source = opaque_source } };
+    if (pages == null) _ = decoded.reclaimScratch();
+    return .{ .prefix = @ptrCast(decoded.slab.ptr), .pixels = .{ .image = resident, .width = decoded.width, .height = decoded.height, .bits = decoded.bits_per_component, .bytes = decoded.pixels.len, .opaque_source = opaque_source, .tiff_pages = pages } };
 }
 pub fn decode(path: [*:0]const u8, result: *Image) c_int {
     result.* = .{};

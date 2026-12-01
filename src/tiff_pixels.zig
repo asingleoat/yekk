@@ -33,6 +33,41 @@ pub const Region = struct {
         if (self.width == 0 or self.height == 0 or self.x >= source.width or self.y >= source.height or
             self.width > source.width - self.x or self.height > source.height - self.y) return error.InvalidDimensions;
     }
+
+    pub fn full(source: Extent) Region {
+        return .{ .x = 0, .y = 0, .width = source.width, .height = source.height };
+    }
+
+    /// The origin places the source's top-left corner in backing pixels.
+    /// Keep a sampling border around the visible source pixels.
+    pub fn viewport(source: Extent, view: Paging, x: f64, y: f64, scale: f64) ?Region {
+        if (scale < 1 or !std.math.isFinite(scale) or !std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+        const width: f64 = @floatFromInt(source.width);
+        const height: f64 = @floatFromInt(source.height);
+        const left: u32 = @intFromFloat(@min(width, @max(0, @floor(-x / scale) - 2)));
+        const top: u32 = @intFromFloat(@min(height, @max(0, @floor(-y / scale) - 2)));
+        const right: u32 = @intFromFloat(@min(width, @max(0, @ceil((@as(f64, @floatFromInt(view.width)) - x) / scale) + 2)));
+        const bottom: u32 = @intFromFloat(@min(height, @max(0, @ceil((@as(f64, @floatFromInt(view.height)) - y) / scale) + 2)));
+        if (right <= left or bottom <= top) return null;
+        return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
+    }
+};
+pub const Paging = struct { width: u32, height: u32 };
+
+const Blocks = struct {
+    first_column: usize,
+    first_row: usize,
+    end_column: usize,
+    end_row: usize,
+
+    fn intersecting(region: Region, header: Header) Blocks {
+        return .{
+            .first_column = region.x / header.block_w,
+            .first_row = region.y / header.block_h,
+            .end_column = (region.x + region.width - 1) / header.block_w + 1,
+            .end_row = (region.y + region.height - 1) / header.block_h + 1,
+        };
+    }
 };
 
 fn openHandle(path: [:0]const u8) ?*c.TIFF {
@@ -146,6 +181,58 @@ pub const Plan = struct {
     pub fn extent(self: *const Plan) Extent {
         return .{ .width = self.header.width, .height = self.header.height };
     }
+    pub fn canPage(self: *const Plan, view: Paging) bool {
+        const header = self.header;
+        if (header.orientation != 1 or view.width == 0 or view.height == 0) return false;
+        const grid = Blocks.intersecting(Region.full(self.extent()), header);
+        // The viewport can start between block boundaries. Estimate the
+        // maximum number of blocks it can touch including its sampling border.
+        const rows = @min(grid.end_row, (view.height +| 4) / header.block_h + @as(usize, 2));
+        const columns = @min(grid.end_column, (view.width +| 4) / header.block_w + @as(usize, 2));
+        return rows * columns <= grid.end_row * grid.end_column / 2;
+    }
+    pub fn allocatePages(self: *const Plan, allocator: std.mem.Allocator, options: Options) Failure!?Paged {
+        const header = self.header;
+        if (header.orientation != 1) return null;
+        const grid = Blocks.intersecting(Region.full(self.extent()), header);
+        const count = std.math.mul(usize, grid.end_row, grid.end_column) catch return error.SizeOverflow;
+        if (options.cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+        const workers = self.workerCount(options.workers, false);
+        // Allow a native strided crop at the bottom edge to include its final
+        // row's padding even when it starts partway across the full image.
+        const layout = try storageLayout(header.width, @as(usize, header.height) + 1, header.scratch_bytes, workers, options.prefix_bytes, options.row_alignment, self.profile.len);
+        const page_offset = try align64(layout.total);
+        const flag_offset = std.math.add(usize, page_offset, @sizeOf(Pages)) catch return error.SizeOverflow;
+        const total = std.math.add(usize, flag_offset, count) catch return error.SizeOverflow;
+        if (total > std.math.maxInt(isize)) return error.SizeOverflow;
+        const prefix = try align64(options.prefix_bytes);
+        const ptr = allocator.rawAlloc(total, .fromByteUnits(64), @returnAddress()) orelse return error.OutOfMemory;
+        const slab = @as([*]align(64) u8, @alignCast(ptr))[0..total];
+        const pixels = slab[prefix..][0..layout.pixel_bytes];
+        const profile = slab[prefix + layout.pixel_bytes ..][0..self.profile.len];
+        @memcpy(profile, self.profile);
+        const resident = slab[flag_offset..];
+        @memset(resident, 0);
+        const pages: *Pages = @ptrCast(@alignCast(slab[page_offset..].ptr));
+        pages.* = .{
+            .name = self.name,
+            .stamp = self.stamp,
+            .header = header,
+            .pixels = pixels,
+            .row_bytes = layout.row_bytes,
+            .resident = resident,
+            .columns = grid.end_column,
+            .max_workers = workers,
+            .scratch_stride = layout.scratch_stride,
+            .scratch = @alignCast(slab[layout.profile_offset + layout.profile_stride .. layout.context_offset]),
+            .work = @ptrCast(@alignCast(slab[layout.context_offset + 64 ..].ptr)),
+            .simd_predictor = options.simd_predictor and header.predictor,
+        };
+        return .{
+            .pages = pages,
+            .decoded = .{ .allocator = allocator, .slab = slab, .pixels = pixels[0 .. pixels.len - layout.row_bytes], .profile = profile, .width = header.width, .height = header.height, .row_bytes = layout.row_bytes, .raw_retirement = options.raw_retirement },
+        };
+    }
     fn decodeImpl(self: *Plan, comptime measured: bool, comptime cropped: bool, allocator: std.mem.Allocator, options: Options, timings: ?*Timings, rectangle: if (cropped) Region else void) Failure!Decoded {
         const region = if (cropped) rectangle else Region{ .x = 0, .y = 0, .width = self.header.width, .height = self.header.height };
         if (options.no_cache and !platform.noCache(self.tif)) return error.UnreadableImage;
@@ -196,7 +283,7 @@ pub const Plan = struct {
         const decode_started = if (measured) runtime.now() else 0;
         platform.run(work[0..workers], struct {
             fn run(item: *BlockWork) void {
-                runWorker(measured, cropped, item);
+                runWorker(measured, cropped, false, item);
             }
         }.run);
         for (work[0..workers]) |*lane| {
@@ -219,6 +306,101 @@ pub const Plan = struct {
     }
 };
 pub const Decoded = @import("pixel_storage").Decoded;
+pub const Paged = struct { decoded: Decoded, pages: *Pages };
+
+/// The image's render worker owns this state. Each block is written at most
+/// once, so native views of previously decoded pixels remain immutable.
+pub const Pages = struct {
+    name: [4096:0]u8,
+    stamp: source_file.Stamp,
+    header: Header,
+    pixels: []u8,
+    row_bytes: usize,
+    resident: []u8,
+    columns: usize,
+    max_workers: usize,
+    scratch_stride: usize,
+    scratch: []align(64) u8,
+    work: [*]BlockWork,
+    simd_predictor: bool,
+    invalid: bool = false,
+    filled: usize = 0,
+
+    pub fn extent(self: *const Pages) Extent {
+        return .{ .width = self.header.width, .height = self.header.height };
+    }
+    pub fn missing(self: *const Pages, region: Region) Failure!usize {
+        if (self.invalid) return error.SourceChanged;
+        try region.validate(self.extent());
+        if (self.filled == self.resident.len) return 0;
+        const blocks = Blocks.intersecting(region, self.header);
+        var count: usize = 0;
+        for (blocks.first_row..blocks.end_row) |row| {
+            for (self.resident[row * self.columns + blocks.first_column .. row * self.columns + blocks.end_column]) |flag| count += @intFromBool(flag == 0);
+        }
+        return count;
+    }
+    pub fn memoryNeeded(self: *const Pages, missing_blocks: usize, workers: usize) u64 {
+        // Bound both resident pixels and any scratch touched by these lanes.
+        return @as(u64, self.header.scratch_bytes / 3 * 4) *| missing_blocks +|
+            @as(u64, self.header.scratch_bytes) *| @min(workers, self.max_workers);
+    }
+    pub fn fill(self: *Pages, region: Region, workers: usize, cancel: ?*const std.atomic.Value(bool)) Failure!usize {
+        const needed = try self.missing(region);
+        if (needed == 0) return 0;
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        const path = std.mem.span(@as([*:0]const u8, &self.name));
+        var plan = (try Plan.open(path)) orelse return error.SourceChanged;
+        defer plan.deinit();
+        if (!std.meta.eql(plan.stamp, self.stamp) or !std.meta.eql(plan.header, self.header)) {
+            self.invalid = true;
+            return error.SourceChanged;
+        }
+        const blocks = Blocks.intersecting(region, self.header);
+        const rows = blocks.end_row - blocks.first_row;
+        const lanes = @max(1, @min(workers, self.max_workers, rows));
+        for (self.work[0..lanes], 0..) |*work, lane| {
+            work.* = .{
+                .plan = &plan,
+                .cancel = cancel,
+                .path = &plan.name,
+                .tif = if (lane == 0) plan.tif else null,
+                .no_cache = false,
+                .simd_predictor = self.simd_predictor,
+                .first_row = @intCast((blocks.first_row + rows * lane / lanes) * self.header.block_h),
+                .end_row = @intCast(@min(self.header.height, (blocks.first_row + rows * (lane + 1) / lanes) * self.header.block_h)),
+                .width = self.header.width,
+                .height = self.header.height,
+                .block_w = self.header.block_w,
+                .block_h = self.header.block_h,
+                .tiled = self.header.tiled,
+                .orientation = 1,
+                .region = Region.full(self.extent()),
+                .row_bytes = self.row_bytes,
+                .scratch = @alignCast(self.scratch[lane * self.scratch_stride ..][0..self.header.scratch_bytes]),
+                .output = @ptrCast(@alignCast(self.pixels.ptr)),
+                .page_columns = .{ .first = blocks.first_column, .end = blocks.end_column, .stride = self.columns },
+                .resident = self.resident,
+            };
+        }
+        platform.run(self.work[0..lanes], struct {
+            fn run(work: *BlockWork) void {
+                runWorker(false, false, true, work);
+            }
+        }.run);
+        if (!std.meta.eql(source_file.Stamp.read(path), @as(?source_file.Stamp, self.stamp))) {
+            self.invalid = true;
+            return error.SourceChanged;
+        }
+        // A cancelled fill may already have completed valid blocks. Retain
+        // those blocks and count only the pixels a retry would still need.
+        const loaded = needed - try self.missing(region);
+        self.filled += loaded;
+        for (self.work[0..lanes]) |work| if (work.failure) |err| return err;
+        return loaded;
+    }
+};
+
 const BlockWork = struct {
     plan: *const Plan,
     cancel: ?*const std.atomic.Value(bool) = null,
@@ -240,11 +422,13 @@ const BlockWork = struct {
     row_bytes: usize,
     scratch: []align(64) u8,
     output: [*]u16,
+    page_columns: struct { first: usize, end: usize, stride: usize } = undefined,
+    resident: []u8 = &.{},
     timings: Timings = .{},
     failure: ?Failure = null,
     thread: ?std.Thread = null,
 };
-fn runWorker(comptime measured: bool, comptime cropped: bool, work: *BlockWork) void {
+fn runWorker(comptime measured: bool, comptime cropped: bool, comptime paged: bool, work: *BlockWork) void {
     const started = if (measured) runtime.now() else 0;
     defer if (measured) {
         work.elapsed_ms = (runtime.now() - started) * 1000;
@@ -270,11 +454,11 @@ fn runWorker(comptime measured: bool, comptime cropped: bool, work: *BlockWork) 
     defer if (!own_handle and work.simd_predictor) {
         _ = c.TIFFSetField(tif, 317, @as(c_int, 2));
     };
-    decodeBlocks(measured, cropped, work, tif) catch |err| {
+    decodeBlocks(measured, cropped, paged, work, tif) catch |err| {
         work.failure = err;
     };
 }
-fn decodeBlocks(comptime measured: bool, comptime cropped: bool, work: *BlockWork, tif: *c.TIFF) Failure!void {
+fn decodeBlocks(comptime measured: bool, comptime cropped: bool, comptime paged: bool, work: *BlockWork, tif: *c.TIFF) Failure!void {
     const width = work.width;
     const height = work.height;
     const block_w = work.block_w;
@@ -288,9 +472,11 @@ fn decodeBlocks(comptime measured: bool, comptime cropped: bool, work: *BlockWor
     var by: u32 = if (work.next_row) |cursor| @intCast(@min(height, cursor.fetchAdd(block_h, .monotonic))) else work.first_row;
     while (by < work.end_row) : (by = if (work.next_row) |cursor| @intCast(@min(height, cursor.fetchAdd(block_h, .monotonic))) else by + @min(block_h, height - by)) {
         if (work.cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
-        var bx: u32 = if (cropped) work.region.x / block_w * block_w else 0;
-        const right = if (cropped) work.region.x + work.region.width else width;
+        var bx: u32 = if (paged) @intCast(work.page_columns.first * block_w) else if (cropped) work.region.x / block_w * block_w else 0;
+        const right: u32 = if (paged) @intCast(@min(width, work.page_columns.end * block_w)) else if (cropped) work.region.x + work.region.width else width;
         while (bx < right) : (bx += @min(block_w, right - bx)) {
+            const slot = if (paged) (by / block_h) * work.page_columns.stride + bx / block_w else 0;
+            if (paged and work.resident[slot] != 0) continue;
             const index = if (tiled) c.TIFFComputeTile(tif, bx, by, 0, 0) else c.TIFFComputeStrip(tif, by, 0);
             const block_started = if (measured) runtime.now() else 0;
             const decoded = if (tiled) c.TIFFReadEncodedTile(tif, index, scratch.ptr, @intCast(scratch.len)) else c.TIFFReadEncodedStrip(tif, index, scratch.ptr, @intCast(scratch.len));
@@ -321,10 +507,11 @@ fn decodeBlocks(comptime measured: bool, comptime cropped: bool, work: *BlockWor
                 platform.insert(scratch.ptr + input_offset, output + out_row * stride + out_column * 4, end_x - x, end_y - y, @as(usize, block_w) * 6, row_bytes) catch return error.DecodeFailed;
                 // Initialize padding with the worker's newly written rows,
                 // avoiding a serial first-touch pass across the entire image.
-                if (end_x == right) for (0..end_y - y) |row| {
+                if (end_x == region.x + region.width) for (0..end_y - y) |row| {
                     const samples = @as(usize, region.width) * 4;
                     @memset(output[(out_row + row) * stride + samples ..][0 .. stride - samples], 0);
                 };
+                if (paged) work.resident[slot] = 1;
                 if (measured) work.timings.conversion_ms += (runtime.now() - conversion_started) * 1000;
                 continue;
             }
@@ -451,4 +638,24 @@ test "TIFF regions match the same full-image pixels across strip and tile bounda
         const cancel: std.atomic.Value(bool) = .init(true);
         try std.testing.expectError(error.Cancelled, plan.decodeRegion(false, allocator, .{ .cancel = &cancel }, null, region));
     }
+}
+
+test "paged TIFF fills only missing tiles and completes in the original allocation" {
+    var plan = (try Plan.open("tests/fixtures/rgb16-tiled-big.tif")).?;
+    defer plan.deinit();
+    var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const paged = (try plan.allocatePages(allocator.allocator(), .{ .workers = 2, .simd_predictor = true })).?;
+    const pages = paged.pages;
+    defer paged.decoded.deinit();
+    const first: Region = .{ .x = 12, .y = 4, .width = 7, .height = 2 };
+    const down: Region = .{ .x = 12, .y = 15, .width = 7, .height = 3 };
+    try std.testing.expectEqual(@as(usize, 4), try pages.missing(Region.full(pages.extent())));
+    try std.testing.expectEqual(@as(usize, 2), try pages.fill(first, 2, null));
+    try std.testing.expectEqual(@as(usize, 2), try pages.fill(down, 2, null));
+    try std.testing.expectEqual(@as(usize, 0), try pages.fill(first, 2, null));
+    try std.testing.expectEqual(@as(usize, 0), try pages.fill(Region.full(pages.extent()), 2, null));
+    const reference = try plan.decode(false, std.testing.allocator, .{}, null);
+    defer reference.deinit();
+    try std.testing.expectEqualSlices(u8, reference.pixels, paged.decoded.pixels);
+    try std.testing.expectEqual(@as(usize, 1), allocator.alloc_index);
 }

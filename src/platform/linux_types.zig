@@ -29,6 +29,7 @@ pub const Image = struct {
     bits: u32 = 0,
     bytes: usize = 0,
     opaque_source: bool = false,
+    tiff_pages: ?*@import("tiff_pixels").Pages = null,
     // u32 source coordinates have at most 32 dyadic levels. This bounds
     // metadata, without imposing a byte quota on retained pixel storage.
     levels: [@bitSizeOf(u32)]?*c.VipsImage = @splat(null),

@@ -845,7 +845,15 @@ fn decodeWorker(state: *State) void {
                     continue;
                 }
             }
-            const image = decodeScheduled(path, memory.allocator(), .{ .speculative = !foreground, .cancel = cancel }) catch |first_error| retry: {
+            const target_view = if (foreground) request else request.forNeighbor(id);
+            var load_options: native.image.LoadOptions = .{ .speculative = !foreground, .cancel = cancel };
+            if (!aggressive and target_view.width > 0 and target_view.height > 0 and
+                (target_view.view.startsAtDetail(target_view.initial_zoom) or
+                    (target_view.navigation == .keep and target_view.view.scale >= 1)))
+            {
+                load_options.tiff_paging = .{ .width = @intCast(target_view.width), .height = @intCast(target_view.height) };
+            }
+            const image = decodeScheduled(path, memory.allocator(), load_options) catch |first_error| retry: {
                 if (state.stop.load(.acquire)) return;
                 if (aggressive and first_error == error.Cancelled) continue;
                 if (first_error != error.OutOfMemory) {
@@ -863,7 +871,8 @@ fn decodeWorker(state: *State) void {
                 state.lock.unlock();
                 _ = state.allocation_retries.fetchAdd(1, .monotonic);
                 reclaim(state, state.getRequest().index);
-                break :retry decodeScheduled(path, memory.allocator(), .{ .speculative = !foreground, .cancel = &state.stop }) catch |err| {
+                load_options.cancel = &state.stop;
+                break :retry decodeScheduled(path, memory.allocator(), load_options) catch |err| {
                     if (state.stop.load(.acquire)) return;
                     output("decode {s}: {s} after reclaim\n", .{ path, @errorName(err) });
                     failedDecode(state, id, stamp);
@@ -1015,7 +1024,10 @@ fn renderWorker(state: *State) void {
             const overlay = if (request.info) (std.fmt.bufPrintSentinel(&overlay_buffer, "{d}/{d}  {d}x{d}  {d}-bit  {d:.1}%  {s}\n{s}", .{ request.ordinal, request.active_count, value.pixels.width, value.pixels.height, value.pixels.bits, result.view.scale * 100, if (request.playing) "playing" else "paused", request.overlay[0..request.overlay_len] }, 0) catch request.overlay[0..request.overlay_len :0]) else request.overlay[0..request.overlay_len :0];
             native.render.menuConfig(if (request.menu.open) &menu.labels else null, if (request.menu.open) @intCast(menu.count) else 0, @intCast(request.menu.selected), @intCast(request.menu.first), @intCast(request.menu.rows), request.menu.x, request.menu.y, request.menu.width, request.menu.row_height, request.menu.scale);
             if (state.config.trace) output("PREPARE index={d} revision={d} prefetch={any} fitted={any} scale={d:.8} at_s={d:.6}\n", .{ request.index, request.revision, !foreground, key.view.fitted, key.view.scale, runtime.now() });
-            var status = native.render.prepare(&value.pixels, key.view, overlay, request.checker, &result.pixels);
+            var blocks: usize = 0;
+            var status = native.render.prepareScheduled(&value.pixels, key.view, overlay, request.checker, &result.pixels, .{ .speculative = !foreground, .cancel = &state.stop }, &blocks);
+            if (status == 0 and state.config.trace and value.pixels.tiff_pages != null)
+                output("TIFF_REGION index={d} blocks={d} prefetch={any}\n", .{ request.index, blocks, !foreground });
             if (status == 0) status = native.window.prepare(&result.pixels);
             if (status != 0) {
                 native.render.free(&result.pixels);

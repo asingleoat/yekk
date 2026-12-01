@@ -27,13 +27,16 @@ from loading. There is no fixed cache-size limit. Memory pressure stops further
 prefetch for the current selection and releases inactive entries.
 
 A **cache hit** means the required data is already in memory.
-A decoded-image hit avoids another decode. An exact prepared-view hit also
-avoids rendering that viewport again. Final window-system display work remains.
+A decoded-image hit reuses the source pixels already in memory. A new view of
+a paged TIFF can also need blocks it has yet to decode. An exact prepared-view
+hit avoids rendering that viewport again. Final window-system display work
+remains.
 
 The cache keeps the fitted view separately from the latest manually adjusted view.
 Fit → zoom → next → previous can therefore return to decoded detail without a
 new load. Returning to fit can reuse the original fitted pixels.
-A new pan position can need rendering, but it still uses the decoded image.
+A new pan position reuses overlapping source pixels. See
+[region decoding](large-image-paging.md) for large TIFFs.
 
 ## Valid data and current requests
 

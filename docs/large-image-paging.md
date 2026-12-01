@@ -1,13 +1,23 @@
 # Large images and region decoding
 
-Yekk currently loads the full decoded image. Zooming to 100% and panning reuse
-those pixels. Workers render only the viewport, the image-display area inside
-the window. Available memory, checked sizes and native API constraints limit loading.
-
 **Region decoding** reads and decodes only the source regions needed for a view.
 **Image paging** manages which decoded regions remain in memory.
-The shared TIFF decoder can read a rectangle for the benchmark below.
-The viewer still uses full-image decoding.
+
+On macOS and Linux, Yekk can open a large TIFF at 100% zoom with
+`yekk --zoom 100 scan.tif`. Workers decode the strips or tiles that intersect the
+visible part of the image. This applies to supported 16-bit RGB TIFFs with
+top-left orientation when the first view needs at most half of the blocks.
+At higher zoom levels, a view can need fewer blocks.
+
+As you pan, Yekk decodes new blocks and keeps blocks it has already decoded.
+Returning to an area uses those pixels while the image stays in the cache.
+All blocks share one image allocation. It reserves address space for the full
+image, and workers write pixels only for the blocks they decode.
+
+Fit-to-window needs pixels across the source image and decodes any remaining
+blocks. Rotation and mirroring also fill the remaining blocks in the current
+implementation. If you first open a single-resolution TIFF at fit-to-window,
+Yekk decodes the full image and reuses those pixels for detail views.
 
 ## File layout determines decode work
 
@@ -28,25 +38,6 @@ An **image pyramid** stores the same picture at several resolutions.
 A smaller level can provide the fit-to-window overview. Full-resolution blocks
 provide detail at 100%. Generating a pyramid adds initial work or temporary storage.
 It must improve viewing latency over full loading without changing source files.
-
-## Paged-backend requirements
-
-- Keep an overview visible while detail loads.
-- Identify blocks by image version, resolution, coordinates and decode settings.
-- Use request revisions to control display replacement, not block identity.
-- Reuse completed blocks across pans and zooms. Do not schedule duplicate loads.
-- Keep storage alive while a view or render job reads it.
-- Fit resident blocks, their records and temporary buffers into the image allocation.
-- Remove unused blocks under memory pressure.
-
-An image version identifies the image data being decoded. A request revision
-identifies the user's latest view. Panning creates a new request, but cached
-blocks from the same source can remain useful. See [cache identifiers](cache-and-pressure.md#valid-data-and-current-requests).
-
-Compare against full loading on real file layouts. Measure time to first detail,
-repeated pans, decoded bytes, rendering and upload. Returning to a block still in
-memory must need no new decoding. Check pixels, block edges, orientation, color
-profiles, alpha, invalid offsets and cancellation.
 
 ## TIFF benchmark
 

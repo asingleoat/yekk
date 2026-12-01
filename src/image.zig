@@ -3,7 +3,7 @@ const n = @import("platform/native.zig");
 pub const Backend = enum { image_io, libtiff, pnm, png, jpeg, jxl, raw };
 pub const Failure = error{ OutOfMemory, UnreadableImage, InvalidDimensions, SizeOverflow, DecodeFailed, IncompleteImage, SourceChanged, Cancelled };
 // Scheduling options impose no application RAM quota.
-pub const Limits = struct { tiff_workers: usize = 0, simd_predictor: bool = true, raw_retirement: bool = false, cancel: ?*const std.atomic.Value(bool) = null };
+pub const Limits = struct { tiff_workers: usize = 0, tiff_paging: ?@import("tiff_pixels").Paging = null, simd_predictor: bool = true, raw_retirement: bool = false, cancel: ?*const std.atomic.Value(bool) = null };
 pub const RenderRequest = struct {
     width: u32,
     height: u32,
@@ -54,6 +54,7 @@ pub const Image = struct {
     async_retirement: bool = false,
     raw_retirement: bool = false,
     scratch_reclaimable_bytes: usize = 0,
+    tiff_pages: ?*@import("tiff_pixels").Pages = null,
     // A single worker at a time owns ci_source. In the application, only the
     // main queue reads/writes the completed surface cache; jobs own their outputs.
     ci_source: ?n.Ref = null,

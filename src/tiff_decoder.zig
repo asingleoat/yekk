@@ -8,12 +8,12 @@ pub const Timings = shared.Timings;
 pub const Layout = shared.Layout;
 
 pub fn load(path: []const u8, allocator: std.mem.Allocator, limits: model.Limits) model.Failure!?*model.Image {
-    return loadImpl(false, path, allocator, null, .{ .workers = limits.tiff_workers, .simd_predictor = limits.simd_predictor, .raw_retirement = limits.raw_retirement });
+    return loadImpl(false, path, allocator, null, .{ .workers = limits.tiff_workers, .simd_predictor = limits.simd_predictor, .raw_retirement = limits.raw_retirement, .cancel = limits.cancel }, limits.tiff_paging);
 }
 pub fn measure(path: []const u8, allocator: std.mem.Allocator, _: model.Limits, timings: *Timings, options: Options) model.Failure!?*model.Image {
-    return loadImpl(true, path, allocator, timings, options);
+    return loadImpl(true, path, allocator, timings, options, null);
 }
-fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Allocator, timings: ?*Timings, options: Options) model.Failure!?*model.Image {
+fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Allocator, timings: ?*Timings, options: Options, paging: ?shared.Paging) model.Failure!?*model.Image {
     const started = if (measured) n.now() else 0;
     var plan = (try shared.Plan.open(path)) orelse return null;
     defer plan.deinit();
@@ -29,6 +29,10 @@ fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Alloca
     selected.row_alignment = 64;
     if (selected.workers == 0) selected.workers = n.performanceCores();
     if (measured) timings.?.metadata_ms = (n.now() - started) * 1000;
+    if (paging) |view| if (plan.canPage(view)) {
+        const paged = (try plan.allocatePages(allocator, selected)).?;
+        return try fromPaged(paged, space);
+    };
     const decoded = try plan.decode(measured, allocator, selected, timings);
     const native_started = if (measured) n.now() else 0;
     const image = try fromDecoded(decoded, space, .libtiff);
@@ -50,11 +54,18 @@ pub fn fromDecodedWithAlpha(decoded: shared.Decoded, space: n.Ref, backend: mode
     return fromDecodedChannels(decoded, space, backend, alpha, false);
 }
 pub fn fromDecodedChannels(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bool, gray: bool) model.Failure!*model.Image {
+    return wrap(decoded, space, backend, alpha, gray, null);
+}
+pub fn fromPaged(paged: shared.Paged, space: n.Ref) model.Failure!*model.Image {
+    return wrap(paged.decoded, space, .libtiff, false, false, paged.pages);
+}
+fn wrap(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bool, gray: bool, pages: ?*shared.Pages) model.Failure!*model.Image {
     var provider_owns = false;
     errdefer if (!provider_owns) decoded.deinit();
     const image: *model.Image = @ptrCast(decoded.slab.ptr);
     image.* = .{ .allocator = decoded.allocator, .native = undefined, .source_width = decoded.width, .source_height = decoded.height, .width = decoded.width, .height = decoded.height, .decoded_bytes = decoded.pixels.len, .pixel_offset = @intFromPtr(decoded.pixels.ptr) - @intFromPtr(decoded.slab.ptr), .bits_per_component = decoded.bits_per_component, .backend = backend, .raw_retirement = decoded.raw_retirement, .slab = decoded.slab };
-    image.scratch_reclaimable_bytes = decoded.reclaimScratch();
+    image.tiff_pages = pages;
+    if (pages == null) image.scratch_reclaimable_bytes = decoded.reclaimScratch();
     const provider = n.CGDataProviderCreateWithData(image, decoded.pixels.ptr, decoded.pixels.len, model.Image.releasePixels) orelse return error.OutOfMemory;
     provider_owns = true;
     defer n.CFRelease(provider);

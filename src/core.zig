@@ -82,6 +82,11 @@ pub const View = struct {
         return .{ .mode = mode, .scale = initial_scale orelse 1 };
     }
 
+    pub fn startsAtDetail(self: View, initial_zoom: ?f64) bool {
+        if (self.manual) return self.scale >= 1;
+        return self.mode == .actual and (if (self.use_initial_zoom) initial_zoom orelse 1 else 1) >= 1;
+    }
+
     // Feh keeps the numeric zoom and displayed image origin, then constrains
     // that origin to the new image. Coordinates here have positive Y downward.
     pub fn keptViewport(self: View, previous: Size, next: Size, viewport: Size) View {

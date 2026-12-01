@@ -266,11 +266,38 @@ fn encodeRegion(output_arg: [*c]c.VipsRegion, sequence: ?*anyopaque, _: ?*anyopa
 /// Eagerly produces an encoded surface. Intermediate float tiles stay in the
 /// worker pipeline instead of allocating a full float viewport and copying it.
 pub fn prepare(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame) c_int {
+    return prepareScheduled(image, view, overlay, checker, frame, .{}, null);
+}
+pub fn prepareScheduled(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame, load_options: image_api.LoadOptions, blocks: ?*usize) c_int {
     frame.* = .{};
-    prepareImpl(image, view, overlay, checker, frame) catch |err| return if (err == error.OutOfMemory) -2 else -1;
+    prepareImpl(image, view, overlay, checker, frame, load_options, blocks) catch |err| return if (err == error.OutOfMemory) -2 else -1;
     return 0;
 }
-fn prepareImpl(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame) !void {
+fn prepareImpl(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame, load_options: image_api.LoadOptions, blocks: ?*usize) !void {
+    if (image.tiff_pages) |pages| {
+        if (view.width <= 0 or view.height <= 0) return error.InvalidViewport;
+        const tiff = @import("tiff_pixels");
+        const extent = pages.extent();
+        const full = tiff.Region.full(extent);
+        const region = if (view.transform == 0)
+            tiff.Region.viewport(extent, .{ .width = @intCast(view.width), .height = @intCast(view.height) }, view.x, view.y, view.scale) orelse full
+        else
+            full;
+        const loaded = try image_api.fillTiffPages(pages, region, load_options);
+        if (blocks) |count| count.* = loaded;
+        if (!std.meta.eql(region, full)) {
+            var cropped: Image = .{ .bits = image.bits, .width = region.width, .height = region.height, .opaque_source = image.opaque_source };
+            try check(c.vips_extract_area(image.image, &cropped.image, @as(c_int, @intCast(region.x)), @as(c_int, @intCast(region.y)), @as(c_int, @intCast(region.width)), @as(c_int, @intCast(region.height)), @as(?*anyopaque, null)));
+            defer image_api.free(&cropped);
+            var adjusted = view;
+            adjusted.x += @as(f64, @floatFromInt(region.x)) * view.scale;
+            adjusted.y += @as(f64, @floatFromInt(region.y)) * view.scale;
+            return preparePixels(&cropped, adjusted, overlay, checker, frame);
+        }
+    }
+    return preparePixels(image, view, overlay, checker, frame);
+}
+fn preparePixels(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame) !void {
     const w = t.current();
     if (overlay.len > 0 or w.menu_labels != null) {
         try renderImage(image, view.width, view.height, view.scale, view.x, view.y, view.nearest, view.transform, frame);

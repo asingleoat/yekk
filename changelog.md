@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Open large RGB16 TIFFs at 100% zoom or higher by decoding the visible strips
+  or tiles. Reuse decoded pixels when you pan or return to the image.
+
 ## 0.2.7 — 2026-12-01
 
 - `--reload` rescans open directories and updates the image order. The viewer

@@ -76,6 +76,43 @@ test "software viewport rendering preserves oriented RGB16, alpha and P3 profile
     try compareIdentity("tests/fixtures/rgb16-orientation1.tif", true, true);
 }
 
+test "paged TIFF viewports match full decoding through pan and fit" {
+    const path = "tests/fixtures/rgb16-tiled-big.tif";
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    var renderer: presentation.Renderer = .{ .software = true };
+    defer renderer.deinit();
+    const full = try decoder.loadWithAllocator(path, 0, std.testing.allocator);
+    defer full.destroy();
+    var plan = (try @import("tiff_pixels").Plan.open(path)).?;
+    defer plan.deinit();
+    const paged = (try plan.allocatePages(std.testing.allocator, .{ .prefix_bytes = @sizeOf(decoder.Image) })).?;
+    const image = try @import("tiff_decoder.zig").fromPaged(paged, n.CGImageGetColorSpace(full.native).?);
+    defer image.destroy();
+    const first: presentation.Request = .{ .width = 5, .height = 5, .transform = .{ .a = 1, .b = 0, .c = 0, .d = 1, .tx = -6, .ty = -11 } };
+    var pan = first;
+    pan.transform.a = 1.25;
+    pan.transform.d = 1.25;
+    pan.transform.tx = -12.25;
+    pan.transform.ty = -0.25;
+    const fit: presentation.Request = .{ .width = 5, .height = 5, .transform = .{ .a = 0.24, .b = 0, .c = 0, .d = 0.24 } };
+    for ([_]presentation.Request{ first, pan, first, fit }, 0..) |request, step| {
+        const reference = try renderer.prepare(full, request);
+        defer n.CFRelease(reference.native());
+        var loaded: usize = 0;
+        const crop = try renderer.prepareScheduled(image, request, .{ .blocks = &loaded });
+        defer n.CFRelease(crop.native());
+        var expected: [100]u8 = undefined;
+        var actual: [100]u8 = undefined;
+        try rgba8(reference.native(), &expected, 5, 5);
+        try rgba8(crop.native(), &actual, 5, 5);
+        try std.testing.expectEqualSlices(u8, &expected, &actual);
+        if (step == 0) try std.testing.expectEqual(@as(usize, 1), loaded);
+        if (step == 2) try std.testing.expectEqual(@as(usize, 0), loaded);
+    }
+    renderer.clearCaches();
+}
+
 fn comparePngEdges(software: bool) !void {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();

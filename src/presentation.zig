@@ -4,6 +4,7 @@ const std = @import("std");
 const objc = @import("objc");
 const n = @import("platform/native.zig");
 const Image = @import("image.zig").Image;
+const tiff = @import("tiff_pixels");
 const O = objc.Object;
 extern "c" var kCIFormatRGBAh: c_int;
 extern "c" var kCIFormatRGBAf: c_int;
@@ -19,6 +20,29 @@ extern "c" fn dispatch_once_f(*isize, ?*anyopaque, *const fn (?*anyopaque) callc
 pub const Purpose = @import("image.zig").SurfacePurpose;
 pub const Surface = @import("image.zig").Surface;
 pub const Request = @import("image.zig").RenderRequest;
+pub const Decode = struct {
+    workers: usize = 1,
+    cancel: ?*const std.atomic.Value(bool) = null,
+    blocks: ?*usize = null,
+};
+
+fn releaseCropOwner(info: ?*anyopaque, _: ?*const anyopaque, _: usize) callconv(.c) void {
+    n.CFRelease(info.?);
+}
+
+fn cropImage(image: *Image, pages: *const tiff.Pages, region: tiff.Region) !n.Ref {
+    // The cropped provider borrows initialized pixels and pins the original
+    // provider, which owns the slab until the last native reader is gone.
+    const offset = @as(usize, region.y) * pages.row_bytes + @as(usize, region.x) * 8;
+    const owner = n.CFRetain(image.native);
+    const provider = n.CGDataProviderCreateWithData(@constCast(owner), pages.pixels[offset..].ptr, @as(usize, region.height) * pages.row_bytes, releaseCropOwner) orelse {
+        n.CFRelease(owner);
+        return error.OutOfMemory;
+    };
+    defer n.CFRelease(provider);
+    return n.CGImageCreate(region.width, region.height, 16, 64, pages.row_bytes, n.CGImageGetColorSpace(image.native) orelse return error.RenderFailed, n.CGImageGetBitmapInfo(image.native), provider, null, true, 0) orelse error.RenderFailed;
+}
+
 pub const Renderer = struct {
     once: isize = 0,
     context: O = .{ .value = null },
@@ -74,18 +98,48 @@ pub const Renderer = struct {
     /// Returns an owned immutable surface. One worker per image; no mutation of
     /// completed caches, so the UI can publish existing hits during this work.
     pub fn prepare(self: *Renderer, image: *Image, request: Request) !Surface {
+        return self.prepareScheduled(image, request, .{});
+    }
+    pub fn prepareScheduled(self: *Renderer, image: *Image, request: Request, decode: Decode) !Surface {
         if (request.width == 0 or request.height == 0 or request.width > 16384 or request.height > 16384) return error.InvalidViewport;
+        var transform = request.transform;
+        var crop: ?n.Ref = null;
+        defer if (crop) |value| n.CFRelease(value);
+        if (image.tiff_pages) |pages| {
+            const extent = pages.extent();
+            const full = tiff.Region.full(extent);
+            const region = if (transform.a == transform.d and transform.b == 0 and transform.c == 0)
+                tiff.Region.viewport(extent, .{ .width = request.width, .height = request.height }, transform.tx, @as(f64, @floatFromInt(request.height)) - transform.ty - transform.d * @as(f64, @floatFromInt(extent.height)), transform.a) orelse full
+            else
+                full;
+            const missing = try pages.missing(region);
+            if (missing > 0) {
+                const available = n.availableMemory();
+                if (available != 0 and pages.memoryNeeded(missing, decode.workers) > available) return error.OutOfMemory;
+                const loaded = try pages.fill(region, decode.workers, decode.cancel);
+                if (decode.blocks) |count| count.* = loaded;
+            }
+            if (!std.meta.eql(region, full)) {
+                crop = try cropImage(image, pages, region);
+                transform.tx += transform.a * @as(f64, @floatFromInt(region.x));
+                transform.ty += transform.d * @as(f64, @floatFromInt(extent.height - region.y - region.height));
+            }
+        }
         dispatch_once_f(&self.once, self, initialize);
         if (self.context.value == null) return error.RendererUnavailable;
-        if (image.ci_source == null) {
+        const input: O = if (crop) |native| cropped: {
+            break :cropped objc.getClass("CIImage").?.msgSend(O, "alloc", .{}).msgSend(O, "initWithCGImage:", .{native});
+        } else original: {
+            if (image.ci_source) |source| break :original .{ .value = @ptrCast(@alignCast(@constCast(source))) };
             const created = objc.getClass("CIImage").?.msgSend(O, "alloc", .{}).msgSend(O, "initWithCGImage:", .{image.native});
             if (created.value == null) return error.RenderFailed;
             image.ci_source = @ptrCast(created.value.?);
-        }
-        const input: O = .{ .value = @ptrCast(@alignCast(@constCast(image.ci_source.?))) };
+            break :original created;
+        };
+        defer if (crop != null) input.release();
         if (input.value == null) return error.RenderFailed;
         const sampled = if (request.nearest) input.msgSend(O, "imageBySamplingNearest", .{}) else input;
-        const transformed = sampled.msgSend(O, "imageByApplyingTransform:highQualityDownsample:", .{ request.transform, !request.nearest });
+        const transformed = sampled.msgSend(O, "imageByApplyingTransform:highQualityDownsample:", .{ transform, !request.nearest });
         const bounds = n.rect(0, 0, @floatFromInt(request.width), @floatFromInt(request.height));
         const clear_color = objc.getClass("CIColor").?.msgSend(O, "colorWithRed:green:blue:alpha:", .{ @as(f64, 0), @as(f64, 0), @as(f64, 0), @as(f64, 0) });
         const clear = objc.getClass("CIImage").?.msgSend(O, "imageWithColor:", .{clear_color}).msgSend(O, "imageByCroppingToRect:", .{bounds});
