@@ -11,7 +11,6 @@
   compared with full-image decoding. It fell from 500 ms to 50 ms on Apple
   Silicon and from 417 ms to 39 ms on x86_64 Linux with software rendering.
   These are the fastest of four runs per build with a warm file cache.
-- Add a TIFF benchmark for region decoding and cached pans.
 
 ## 0.2.6 — 2026-11-24
 
