@@ -7,6 +7,10 @@
 - Decode supported RGB PNGs faster with less temporary memory.
 - Open large RGB16 TIFFs at 100% zoom or higher by decoding the strips or tiles
   needed for the view. Reuse decoded pixels when you pan or return to the image.
+  On a 239-megapixel scan at 100% zoom, time to the first frame fell about 90%
+  compared with full-image decoding. It fell from 500 ms to 50 ms on Apple
+  Silicon and from 417 ms to 39 ms on x86_64 Linux with software rendering.
+  These are the fastest of four runs per build with a warm file cache.
 - Add a TIFF benchmark for region decoding and cached pans.
 
 ## 0.2.6 — 2026-11-24
