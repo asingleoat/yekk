@@ -26,6 +26,24 @@ This lets successive writes reuse small regions of CPU cache.
 Platform code converts RGB to RGBA by adding an opaque alpha channel.
 macOS uses Apple's Accelerate routines. Linux uses vectorized Zig.
 
+### TIFF region decoding
+
+When a supported large TIFF opens at 100% zoom or higher, workers decode the
+strips or tiles that cover the visible area. They keep those blocks in the
+image allocation for pans and return visits. Fitting the whole image decodes
+any remaining blocks. See [large images and region decoding](large-image-paging.md).
+
+The first 1024×768 view of a 239-megapixel scan at 100% zoom needed 21 of its
+349 strips. The table shows time from the view request to the first frame.
+Both builds used eight workers and a warm file cache. Each time is the
+fastest of four runs per build. Linux used the SDL dummy video driver with
+software rendering.
+
+| System | Full-image decoding | Region decoding |
+| --- | ---: | ---: |
+| Apple Silicon macOS | 500 ms | 50 ms |
+| x86_64 Linux | 417 ms | 39 ms |
+
 ## PNM decoding
 
 Shared Zig code decodes PBM, PGM and PPM files. One allocation holds the image
