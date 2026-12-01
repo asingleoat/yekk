@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.7 — 2026-12-01
 
 - `--reload` rescans open directories and updates the image order. The viewer
   keeps the selected image while it is still on the list.
 - Decode supported RGB PNGs faster with less temporary memory.
+- Add a TIFF benchmark for region decoding and cached pans.
 
 ## 0.2.6 — 2026-11-24
 

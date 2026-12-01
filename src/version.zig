@@ -1,2 +1,2 @@
-pub const number = "0.2.6";
+pub const number = "0.2.7";
 pub const text = "yekk " ++ number;
