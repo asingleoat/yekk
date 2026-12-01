@@ -1,13 +1,15 @@
 //! PNG container, filters, sample expansion and Adam7 in Zig. libdeflate owns
 //! only zlib decompression. Pixels, ICC data and temporary bytes share one slab.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("png_bindings");
 const source = @import("source");
 const Extent = @import("raster").Extent;
 pub const Decoded = @import("pixel_storage").Decoded;
+const Order = @import("pixel_storage").Order;
 pub const Failure = source.Error || error{ OutOfMemory, Cancelled, SourceChanged };
 pub const Options = struct {
-    order: @import("pixel_storage").Order = .rgba,
+    order: Order = .rgba,
     prefix_bytes: usize = 0,
     row_alignment: usize = 1,
     raw_retirement: bool = false,
@@ -221,7 +223,11 @@ pub const Plan = struct {
         }
         return total;
     }
-    const Layout = struct { prefix: usize, row: usize, end: usize, profile_end: usize, compressed_end: usize, total: usize };
+    fn canRestoreRgbInPlace(self: Plan) bool {
+        return self.header.kind == .rgb and self.header.depth == 8 and !self.header.interlace and
+            self.orientation == .identity and self.transparent == null;
+    }
+    const Layout = struct { prefix: usize, row: usize, end: usize, profile_end: usize, compressed_end: usize, raw_start: usize, raw_end: usize, total: usize };
     fn layout(self: Plan, options: Options) Failure!Layout {
         if (options.row_alignment == 0 or !std.math.isPowerOfTwo(options.row_alignment)) return error.SizeOverflow;
         const size = self.extent();
@@ -230,7 +236,18 @@ pub const Plan = struct {
         const end = try add(prefix, try mul(row, size.height));
         const profile_end = try add(end, if (self.profile) |p| p.bytes else 0);
         const compressed_end = try add(profile_end, @max(self.compressed_bytes, if (self.profile) |p| p.compressed.length else 0));
-        return .{ .prefix = prefix, .row = row, .end = end, .profile_end = profile_end, .compressed_end = compressed_end, .total = try add(compressed_end, try self.rawBytes()) };
+        const raw_bytes = try self.rawBytes();
+        const raw_end = if (self.canRestoreRgbInPlace()) end else try add(compressed_end, raw_bytes);
+        return .{
+            .prefix = prefix,
+            .row = row,
+            .end = end,
+            .profile_end = profile_end,
+            .compressed_end = compressed_end,
+            .raw_start = raw_end - raw_bytes,
+            .raw_end = raw_end,
+            .total = @max(compressed_end, raw_end),
+        };
     }
     pub fn storageBytes(self: Plan, options: Options) Failure!usize {
         return (try self.layout(options)).total;
@@ -245,7 +262,7 @@ pub const Plan = struct {
         const decompressor = c.libdeflate_alloc_decompressor() orelse return error.OutOfMemory;
         defer c.libdeflate_free_decompressor(decompressor);
         const compressed = slab[storage.profile_end..storage.compressed_end];
-        const raw = slab[storage.compressed_end..];
+        const raw = slab[storage.raw_start..storage.raw_end];
         if (self.profile) |profile| {
             const input = compressed[0..profile.compressed.length];
             try readExact(self.file, input, profile.compressed.offset);
@@ -257,7 +274,13 @@ pub const Plan = struct {
         try cancelled(options.cancel);
         try inflate(decompressor, compressed[0..self.compressed_bytes], raw);
         try cancelled(options.cancel);
-        if (self.header.depth == 16) try self.restore(u16, raw, decoded, options.cancel) else try self.restore(u8, raw, decoded, options.cancel);
+        if (self.canRestoreRgbInPlace()) {
+            try restoreRgb(raw, decoded, options.cancel);
+        } else if (self.header.depth == 16) {
+            try self.restore(u16, raw, decoded, options.cancel);
+        } else {
+            try self.restore(u8, raw, decoded, options.cancel);
+        }
         const row_pixels = @as(usize, decoded.width) * 4 * (decoded.bits_per_component / 8);
         if (row_pixels < decoded.row_bytes) for (0..decoded.height) |y| @memset(decoded.pixels[y * decoded.row_bytes + row_pixels ..][0 .. decoded.row_bytes - row_pixels], 0);
         if (!self.file.unchanged()) return error.SourceChanged;
@@ -460,6 +483,78 @@ fn paeth(a: u8, b: u8, upper_left: u8) u8 {
     const db = @abs(p - b);
     const dc = @abs(p - upper_left);
     return if (da <= db and da <= dc) a else if (db <= dc) b else upper_left;
+}
+
+fn restoreRgb(raw: []const u8, decoded: Decoded, cancel: ?*const std.atomic.Value(bool)) Failure!void {
+    const input_bytes = @as(usize, decoded.width) * 3;
+    const output_bytes = @as(usize, decoded.width) * 4;
+    var prior: ?[]const u8 = null;
+    for (0..decoded.height) |y| {
+        try cancelled(cancel);
+        const filtered = raw[y * (input_bytes + 1) ..][0 .. input_bytes + 1];
+        const output = decoded.pixels[y * decoded.row_bytes ..][0..output_bytes];
+        switch (decoded.order) {
+            inline .rgba, .argb => |order| switch (filtered[0]) {
+                inline 0, 1, 2, 3, 4 => |filter| restoreRgbRow(order, filter, filtered[1..], prior, output),
+                else => return error.DecodeFailed,
+            },
+        }
+        prior = output;
+    }
+}
+
+fn restoreRgbRow(comptime order: Order, comptime filter: u8, row: []const u8, prior: ?[]const u8, output: []u8) void {
+    if (builtin.cpu.arch == .x86_64 and filter == 4) return restorePaethRgbRow(order, row, prior, output);
+    const color_start = if (order == .rgba) 0 else 1;
+    var left: [3]u8 = @splat(0);
+    var upper_left: [3]u8 = @splat(0);
+    for (0..row.len / 3) |x| {
+        // The filtered stream sits at the tail of the output allocation. Four
+        // output bytes replace three consumed bytes. Unread input can meet the
+        // output cursor at the last pixel, so load all three before writing.
+        const input = row[x * 3 ..][0..3].*;
+        inline for (0..3) |channel| {
+            const up = if (prior) |p| p[x * 4 + color_start + channel] else 0;
+            const a = left[channel];
+            const prediction: u8 = switch (filter) {
+                0 => 0,
+                1 => a,
+                2 => up,
+                3 => @intCast((@as(u16, a) + up) / 2),
+                4 => paeth(a, up, upper_left[channel]),
+                else => unreachable,
+            };
+            left[channel] = input[channel] +% prediction;
+            upper_left[channel] = up;
+        }
+        output[x * 4 ..][0..4].* = if (order == .rgba)
+            .{ left[0], left[1], left[2], 255 }
+        else
+            .{ 255, left[0], left[1], left[2] };
+    }
+}
+
+fn restorePaethRgbRow(comptime order: Order, row: []const u8, prior: ?[]const u8, output: []u8) void {
+    const Byte = @Vector(4, u8);
+    const Signed = @Vector(4, i16);
+    var left: Byte = @splat(0);
+    var upper_left: Byte = @splat(0);
+    for (0..row.len / 3) |x| {
+        const rgb = row[x * 3 ..][0..3].*;
+        const input: Byte = if (order == .rgba) .{ rgb[0], rgb[1], rgb[2], 0 } else .{ 0, rgb[0], rgb[1], rgb[2] };
+        const up: Byte = if (prior) |p| p[x * 4 ..][0..4].* else @splat(0);
+        const a: Signed = @intCast(left);
+        const b: Signed = @intCast(up);
+        const c0: Signed = @intCast(upper_left);
+        const da = @abs(b - c0);
+        const db = @abs(a - c0);
+        const dc = @abs(a + b - c0 - c0);
+        const prediction = @select(u8, (da <= db) & (da <= dc), left, @select(u8, db <= dc, up, upper_left));
+        left = input +% prediction;
+        left[if (order == .rgba) 3 else 0] = 255;
+        output[x * 4 ..][0..4].* = left;
+        upper_left = up;
+    }
 }
 
 test "PNG preserves every integer layout, Adam7 pass, row filter and transparency value in one slab" {

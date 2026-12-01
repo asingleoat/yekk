@@ -45,8 +45,11 @@ Other ranges use checked integer scaling. Header probing does not decode pixels.
 PNG header parsing plans one allocation for pixels, ICC data, compressed input
 and filter buffers. The decoder reads IDAT payloads directly into that storage
 and checks CRCs during the read. libdeflate expands the zlib stream. Zig restores
-row filters and expands samples to RGBA without a separate full-file copy.
-The common RGB8 path selects its pixel layout outside the pixel loop.
+row filters and expands samples to RGBA. For non-interlaced RGB8 images with
+identity orientation and no transparent color, libdeflate writes its output
+into the end of the pixel buffer. Zig reads the filtered samples before writing
+the overlapping display pixels. Each row uses the restored pixels of the
+previous row for its predictions. This avoids an image-sized filter buffer.
 
 The shared JPEG adapter stores compressed
 input, pixels, ICC data and orientation buffers in one allocation. The native
