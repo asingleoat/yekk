@@ -17,7 +17,9 @@ image, and workers write pixels only for the blocks they decode.
 Fit-to-window needs pixels across the source image and decodes any remaining
 blocks. Rotation and mirroring also fill the remaining blocks in the current
 implementation. If you first open a single-resolution TIFF at fit-to-window,
-Yekk decodes the full image and reuses those pixels for detail views.
+Yekk decodes the full image and reuses those pixels for detail views. For
+supported strips, it also builds a smaller image during decode to render the
+fitted view. Both sets of pixels share one allocation.
 
 ## File layout determines decode work
 

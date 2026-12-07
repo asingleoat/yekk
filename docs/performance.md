@@ -44,6 +44,30 @@ software rendering.
 | Apple Silicon macOS | 500 ms | 50 ms |
 | x86_64 Linux | 417 ms | 39 ms |
 
+### TIFF fit-to-window
+
+For large RGB16 TIFFs with top-left orientation and no embedded color profile,
+workers can average each strip in linear light while they decode it. The
+reduction factor depends on the viewport size and the strip height. Each worker
+writes its own overview rows into the image allocation.
+
+The renderer uses the overview when it has enough pixels for the view.
+It uses the full-resolution pixels at 100% zoom and for nearest-neighbor
+sampling. Nearest-neighbor sampling selects original pixels without averaging
+them. The full-resolution path also handles images without an overview.
+
+The [README benchmark](../README.md#large-tiffs) compares the portable v0.2.7
+and v0.2.8 packages on an Apple M1 Max and an AMD Ryzen 9 7950X. It uses two
+16-bit RGB film scans of 9153×6230 and 17151×13958 pixels. Both store one
+resolution in compressed strips. Eight workers decode each image. The test
+reads each file into the OS cache before each run. The table gives the minimum
+of eight interleaved runs per version and image.
+
+macOS measures from the selection request to the first fitted layer commit at
+1024×768. Linux measures decode and software rendering at 1100×760 before
+window presentation. Both runs track memory allocation. The macOS pan test
+and a Linux viewer trace also check reuse of the full-resolution pixels.
+
 ## PNM decoding
 
 Shared Zig code decodes PBM, PGM and PPM files. One allocation holds the image

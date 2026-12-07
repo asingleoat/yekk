@@ -8,12 +8,12 @@ pub const Timings = shared.Timings;
 pub const Layout = shared.Layout;
 
 pub fn load(path: []const u8, allocator: std.mem.Allocator, limits: model.Limits) model.Failure!?*model.Image {
-    return loadImpl(false, path, allocator, null, .{ .workers = limits.tiff_workers, .simd_predictor = limits.simd_predictor, .raw_retirement = limits.raw_retirement, .cancel = limits.cancel }, limits.tiff_paging);
+    return loadImpl(false, path, allocator, null, .{ .workers = limits.tiff_workers, .simd_predictor = limits.simd_predictor, .raw_retirement = limits.raw_retirement, .cancel = limits.cancel }, limits.tiff_view);
 }
 pub fn measure(path: []const u8, allocator: std.mem.Allocator, _: model.Limits, timings: *Timings, options: Options) model.Failure!?*model.Image {
     return loadImpl(true, path, allocator, timings, options, null);
 }
-fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Allocator, timings: ?*Timings, options: Options, paging: ?shared.Paging) model.Failure!?*model.Image {
+fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Allocator, timings: ?*Timings, options: Options, view: ?shared.InitialView) model.Failure!?*model.Image {
     const started = if (measured) n.now() else 0;
     var plan = (try shared.Plan.open(path)) orelse return null;
     defer plan.deinit();
@@ -29,19 +29,51 @@ fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Alloca
     selected.row_alignment = 64;
     if (selected.workers == 0) selected.workers = n.performanceCores();
     if (measured) timings.?.metadata_ms = (n.now() - started) * 1000;
-    if (paging) |view| if (plan.canPage(view)) {
-        const paged = (try plan.allocatePages(allocator, selected)).?;
-        return try fromPaged(paged, space);
+    if (view) |initial| switch (initial) {
+        .detail => |viewport| if (plan.canPage(viewport)) {
+            const paged = (try plan.allocatePages(allocator, selected)).?;
+            return try fromPaged(paged, space);
+        },
+        .overview => |viewport| {
+            selected.overview = viewport;
+            const available = n.availableMemory();
+            if (available != 0 and try plan.fullStorageBytes(selected) > available) selected.overview = null;
+        },
     };
-    const decoded = try plan.decode(measured, allocator, selected, timings);
+    const decoded = plan.decode(measured, allocator, selected, timings) catch |err| retry: {
+        if (err != error.OutOfMemory or selected.overview == null) return err;
+        selected.overview = null;
+        break :retry try plan.decode(measured, allocator, selected, timings);
+    };
     const native_started = if (measured) n.now() else 0;
     const image = try fromDecoded(decoded, space, .libtiff);
+    if (decoded.overview) |overview| {
+        if (wrapOverview(overview, image.native)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction };
+    }
     if (measured) {
         timings.?.native_ms = (n.now() - native_started) * 1000;
         timings.?.total_ms = (n.now() - started) * 1000;
     }
     return image;
 }
+extern "c" var kCGColorSpaceExtendedLinearSRGB: n.Ref;
+
+fn wrapOverview(overview: shared.Overview, source: n.Ref) ?n.Ref {
+    const color = n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) orelse return null;
+    defer n.CFRelease(color);
+    const owner = n.CFRetain(source);
+    const provider = n.CGDataProviderCreateWithData(@constCast(owner), overview.pixels.ptr, overview.pixels.len, releaseSource) orelse {
+        n.CFRelease(owner);
+        return null;
+    };
+    defer n.CFRelease(provider);
+    return n.CGImageCreate(overview.width, overview.height, 16, 64, overview.row_bytes, color, 0x1005, provider, null, true, 0);
+}
+
+fn releaseSource(info: ?*anyopaque, _: ?*const anyopaque, _: usize) callconv(.c) void {
+    n.CFRelease(info.?);
+}
+
 pub fn storageLayout(width: usize, height: usize, scratch: usize, workers: usize) model.Failure!Layout {
     return shared.storageLayout(width, height, scratch, workers, @sizeOf(model.Image), 64, 0);
 }

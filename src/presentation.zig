@@ -125,9 +125,26 @@ pub const Renderer = struct {
                 transform.ty += transform.d * @as(f64, @floatFromInt(extent.height - region.y - region.height));
             }
         }
+        var alternate = crop;
+        var image_bounds: ?n.Rect = null;
+        if (image.tiff_overview) |overview| {
+            const factor: f64 = @floatFromInt(overview.reduction.factor());
+            if (!request.nearest and transform.a == transform.d and transform.b == 0 and transform.c == 0 and transform.a > 0 and transform.a * factor <= 1) {
+                const width: f64 = @floatFromInt(image.width);
+                const height: f64 = @floatFromInt(image.height);
+                const reduced_height: f64 = @floatFromInt(n.CGImageGetHeight(overview.image));
+                // Keep the original grid from the top-left corner. Clip the
+                // partial blocks at the right and bottom to the source extent.
+                image_bounds = n.rect(transform.tx, transform.ty, transform.a * width, transform.d * height);
+                transform.ty -= transform.d * (factor * reduced_height - height);
+                transform.a *= factor;
+                transform.d *= factor;
+                alternate = overview.image;
+            }
+        }
         dispatch_once_f(&self.once, self, initialize);
         if (self.context.value == null) return error.RendererUnavailable;
-        const input: O = if (crop) |native| cropped: {
+        const input: O = if (alternate) |native| cropped: {
             break :cropped objc.getClass("CIImage").?.msgSend(O, "alloc", .{}).msgSend(O, "initWithCGImage:", .{native});
         } else original: {
             if (image.ci_source) |source| break :original .{ .value = @ptrCast(@alignCast(@constCast(source))) };
@@ -136,10 +153,11 @@ pub const Renderer = struct {
             image.ci_source = @ptrCast(created.value.?);
             break :original created;
         };
-        defer if (crop != null) input.release();
+        defer if (alternate != null) input.release();
         if (input.value == null) return error.RenderFailed;
         const sampled = if (request.nearest) input.msgSend(O, "imageBySamplingNearest", .{}) else input;
-        const transformed = sampled.msgSend(O, "imageByApplyingTransform:highQualityDownsample:", .{ transform, !request.nearest });
+        var transformed = sampled.msgSend(O, "imageByApplyingTransform:highQualityDownsample:", .{ transform, !request.nearest });
+        if (image_bounds) |rect| transformed = transformed.msgSend(O, "imageByCroppingToRect:", .{rect});
         const bounds = n.rect(0, 0, @floatFromInt(request.width), @floatFromInt(request.height));
         const clear_color = objc.getClass("CIColor").?.msgSend(O, "colorWithRed:green:blue:alpha:", .{ @as(f64, 0), @as(f64, 0), @as(f64, 0), @as(f64, 0) });
         const clear = objc.getClass("CIImage").?.msgSend(O, "imageWithColor:", .{clear_color}).msgSend(O, "imageByCroppingToRect:", .{bounds});

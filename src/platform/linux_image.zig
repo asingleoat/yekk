@@ -250,7 +250,8 @@ pub const Loaded = struct { prefix: *align(64) anyopaque, pixels: Image };
 
 /// The caller's record and decoder pixels share one owned allocation. The
 /// native source owns it until its final reference, including lazy graphs.
-pub const LoadOptions = struct { speculative: bool = false, tiff_paging: ?tiff.Paging = null, cancel: ?*const std.atomic.Value(bool) = null };
+pub const TiffViewport = tiff.Viewport;
+pub const LoadOptions = struct { speculative: bool = false, tiff_view: ?tiff.InitialView = null, cancel: ?*const std.atomic.Value(bool) = null };
 fn acquireWorkers(wanted: usize, options: LoadOptions) !usize {
     const desired = @min(wanted, if (options.speculative) @max(1, decode_workers / 2) else decode_workers);
     while (true) {
@@ -346,17 +347,27 @@ pub fn loadOpened(prefix_bytes: usize, allocator: std.mem.Allocator, path: [*:0]
             if (plan.header.width > std.math.maxInt(c_int) or plan.header.height > std.math.maxInt(c_int)) return error.InvalidDimensions;
             const workers = try acquireWorkers(plan.workerCount(decode_workers, false), load_options);
             defer _ = busy_workers.fetchSub(workers, .release);
-            const width: usize = if (plan.header.orientation >= 5) plan.header.height else plan.header.width;
-            const height: usize = if (plan.header.orientation >= 5) plan.header.width else plan.header.height;
-            const options: tiff.Options = .{ .workers = workers, .simd_predictor = true, .raw_retirement = !build_options.debug_allocator, .prefix_bytes = owner_offset + @sizeOf(Owner), .row_alignment = 1, .cancel = load_options.cancel };
-            if (load_options.tiff_paging) |view| if (plan.canPage(view)) {
-                const paged = (try plan.allocatePages(allocator, options)).?;
-                return wrapPixels(paged.decoded, allocator, owner_offset, true, false, paged.pages);
+            var options: tiff.Options = .{ .workers = workers, .simd_predictor = true, .raw_retirement = !build_options.debug_allocator, .prefix_bytes = owner_offset + @sizeOf(Owner), .row_alignment = 1, .cancel = load_options.cancel };
+            if (load_options.tiff_view) |view| switch (view) {
+                .detail => |viewport| if (plan.canPage(viewport)) {
+                    const paged = (try plan.allocatePages(allocator, options)).?;
+                    return wrapPixels(paged.decoded, allocator, owner_offset, true, false, paged.pages);
+                },
+                .overview => |viewport| options.overview = viewport,
             };
-            const layout = try tiff.storageLayout(width, height, plan.header.scratch_bytes, workers, owner_offset + @sizeOf(Owner), 1, plan.profile.len);
-            try reserveTemporary(layout.total);
-            defer releaseTemporary(layout.total);
-            const decoded = try plan.decode(false, allocator, options, null);
+            var bytes = try plan.fullStorageBytes(options);
+            reserveTemporary(bytes) catch |err| {
+                if (options.overview == null) return err;
+                options.overview = null;
+                bytes = try plan.fullStorageBytes(options);
+                try reserveTemporary(bytes);
+            };
+            defer releaseTemporary(bytes);
+            const decoded = plan.decode(false, allocator, options, null) catch |err| retry: {
+                if (err != error.OutOfMemory or options.overview == null) return err;
+                options.overview = null;
+                break :retry try plan.decode(false, allocator, options, null);
+            };
             return wrapDecoded(decoded, allocator, owner_offset);
         }
     };
@@ -381,6 +392,19 @@ pub fn loadOpened(prefix_bytes: usize, allocator: std.mem.Allocator, path: [*:0]
     c.g_object_set_data_full(@ptrCast(pixels.image), "yekk-owner", owner, Owner.destroy);
     return .{ .prefix = @ptrCast(slab.ptr), .pixels = pixels };
 }
+fn wrapOverview(overview: tiff.Overview, source: *c.VipsImage) Error!*c.VipsImage {
+    const resident = c.vips_image_new_from_memory(overview.pixels.ptr, overview.pixels.len, @intCast(overview.width), @intCast(overview.height), 4, c.VIPS_FORMAT_USHORT) orelse return error.OutOfMemory;
+    defer t.unref(resident);
+    c.g_object_set_data_full(@ptrCast(resident), "yekk-source", c.g_object_ref(source), releaseObject);
+    var rgb: ?*c.VipsImage = null;
+    defer t.unref(rgb);
+    try check(c.vips_extract_band(resident, &rgb, 0, "n", @as(c_int, 3), @as(?*anyopaque, null)));
+    var linear: ?*c.VipsImage = null;
+    try check(c.vips_linear1(rgb, &linear, @as(f64, 1.0 / 65535.0), @as(f64, 0), @as(?*anyopaque, null)));
+    linear.?.Type = c.VIPS_INTERPRETATION_scRGB;
+    return linear.?;
+}
+
 fn wrapProfiled(decoded: tiff.Decoded, allocator: std.mem.Allocator, owner_offset: usize, opaque_source: bool, gray_source: bool) !Loaded {
     var owned = true;
     errdefer if (owned) decoded.deinit();
@@ -421,7 +445,14 @@ fn wrapPixels(decoded: tiff.Decoded, allocator: std.mem.Allocator, owner_offset:
         c.vips_image_set_int(resident, "yekk-gray-profile", @intFromBool(gray_profile));
     }
     if (pages == null) _ = decoded.reclaimScratch();
-    return .{ .prefix = @ptrCast(decoded.slab.ptr), .pixels = .{ .image = resident, .width = decoded.width, .height = decoded.height, .bits = decoded.bits_per_component, .bytes = decoded.pixels.len, .opaque_source = opaque_source, .tiff_pages = pages } };
+    var image: Image = .{ .image = resident, .width = decoded.width, .height = decoded.height, .bits = decoded.bits_per_component, .bytes = decoded.pixels.len, .opaque_source = opaque_source, .tiff_pages = pages };
+    if (decoded.overview) |overview| {
+        image.bytes += overview.pixels.len;
+        if (wrapOverview(overview, resident)) |linear| {
+            image.tiff_overview = .{ .image = linear, .level = overview.reduction.level() };
+        } else |_| {}
+    }
+    return .{ .prefix = @ptrCast(decoded.slab.ptr), .pixels = image };
 }
 pub fn decode(path: [*:0]const u8, result: *Image) c_int {
     result.* = .{};
@@ -519,6 +550,7 @@ pub fn free(image: *Image) void {
     if (old.preview) |preview| t.unref(preview.surface);
     t.unref(old.overview);
     for (old.levels) |level| t.unref(level);
+    if (old.tiff_overview) |overview| t.unref(overview.image);
     t.unref(old.working);
     // The last native source reference can release the caller's whole record.
     t.unref(old.image);

@@ -13,7 +13,25 @@ Download macOS and Linux binaries from [Releases](https://github.com/asingleoat/
 
 ## Performance
 
-Review three photos at fit-to-window and 100%, then revisit the first two.
+### Large TIFFs
+
+Yekk 0.2.8 fits supported 16-bit RGB TIFFs faster. It keeps the
+full-resolution pixels for 100% zoom and panning. The test uses
+57- and 239-megapixel film scans.
+
+| System | Scan | v0.2.7 | v0.2.8 |
+| --- | ---: | ---: | ---: |
+| Apple Silicon macOS | 57 MP | 204 ms | 148 ms |
+| Apple Silicon macOS | 239 MP | 804 ms | 546 ms |
+| x86_64 Linux | 57 MP | 185 ms | 136 ms |
+| x86_64 Linux | 239 MP | 635 ms | 462 ms |
+
+See the [test conditions](docs/performance.md#tiff-fit-to-window).
+
+### Viewer comparison
+
+An earlier Linux test reviewed three photos at fit-to-window and 100%.
+It then revisited the first two photos.
 With 239 megapixel TIFFs, minimum total waiting time was 2.04 s for Yekk,
 20.13 s for feh and 32.38 s for imv.
 

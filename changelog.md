@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8 — 2026-12-07
+
+- Fit supported large 16-bit RGB TIFFs faster and reuse the full-resolution
+  pixels at 100% zoom and during pans. On a 239 MP scan, fit took
+  32% less time on Apple Silicon and 27% less time on x86_64 Linux.
+
 ## 0.2.7 — 2026-12-01
 
 - `--reload` rescans open directories and updates the image order. The viewer

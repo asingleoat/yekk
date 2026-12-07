@@ -847,11 +847,14 @@ fn decodeWorker(state: *State) void {
             }
             const target_view = if (foreground) request else request.forNeighbor(id);
             var load_options: native.image.LoadOptions = .{ .speculative = !foreground, .cancel = cancel };
-            if (!aggressive and target_view.width > 0 and target_view.height > 0 and
-                (target_view.view.startsAtDetail(target_view.initial_zoom) or
-                    (target_view.navigation == .keep and target_view.view.scale >= 1)))
-            {
-                load_options.tiff_paging = .{ .width = @intCast(target_view.width), .height = @intCast(target_view.height) };
+            if (target_view.width > 0 and target_view.height > 0) {
+                const pixels: native.image.TiffViewport = .{ .width = @intCast(target_view.width), .height = @intCast(target_view.height) };
+                const detail = target_view.view.startsAtDetail(target_view.initial_zoom) or (target_view.navigation == .keep and target_view.view.scale >= 1);
+                if (!aggressive and detail) {
+                    load_options.tiff_view = .{ .detail = pixels };
+                } else if (!detail and !target_view.nearest) {
+                    load_options.tiff_view = .{ .overview = pixels };
+                }
             }
             const image = decodeScheduled(path, memory.allocator(), load_options) catch |first_error| retry: {
                 if (state.stop.load(.acquire)) return;
@@ -2722,7 +2725,9 @@ fn headless(state: *State) !void {
     if (state.config.sheet.output_only) return;
     if (state.catalog.count != 1) return error.BenchmarkRequiresOneImage;
     const start = runtime.now();
-    const image = try decode(state.catalog.entries[0].path);
+    const image = try decodeScheduled(state.catalog.entries[0].path, memory.allocator(), .{
+        .tiff_view = .{ .overview = .{ .width = 1100, .height = 760 } },
+    });
     defer image.destroy();
     const decoded = runtime.now();
     var frame = native.Frame{};

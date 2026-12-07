@@ -7,7 +7,7 @@ const source_file = @import("source");
 const platform = @import("platform/tiff_runtime.zig");
 const Extent = @import("raster").Extent;
 pub const Failure = error{ OutOfMemory, UnreadableImage, InvalidDimensions, SizeOverflow, DecodeFailed, IncompleteImage, SourceChanged, Cancelled };
-pub const Options = struct { workers: usize = 1, no_cache: bool = false, poison_allocation: bool = false, dynamic: bool = false, simd_predictor: bool = false, raw_retirement: bool = false, prefix_bytes: usize = 0, row_alignment: usize = 64, cancel: ?*const std.atomic.Value(bool) = null };
+pub const Options = struct { overview: ?Viewport = null, workers: usize = 1, no_cache: bool = false, poison_allocation: bool = false, dynamic: bool = false, simd_predictor: bool = false, raw_retirement: bool = false, prefix_bytes: usize = 0, row_alignment: usize = 64, cancel: ?*const std.atomic.Value(bool) = null };
 pub const Timings = struct {
     metadata_ms: f64 = 0,
     allocation_ms: f64 = 0,
@@ -40,7 +40,7 @@ pub const Region = struct {
 
     /// The origin places the source's top-left corner in backing pixels.
     /// Keep a sampling border around the visible source pixels.
-    pub fn viewport(source: Extent, view: Paging, x: f64, y: f64, scale: f64) ?Region {
+    pub fn viewport(source: Extent, view: Viewport, x: f64, y: f64, scale: f64) ?Region {
         if (scale < 1 or !std.math.isFinite(scale) or !std.math.isFinite(x) or !std.math.isFinite(y)) return null;
         const width: f64 = @floatFromInt(source.width);
         const height: f64 = @floatFromInt(source.height);
@@ -52,7 +52,21 @@ pub const Region = struct {
         return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
     }
 };
-pub const Paging = struct { width: u32, height: u32 };
+pub const Viewport = struct { width: u32, height: u32 };
+pub const InitialView = union(enum) { detail: Viewport, overview: Viewport };
+
+const OverviewLayout = struct {
+    offset: usize,
+    length: usize,
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    reduction: Reduction,
+
+    fn bind(self: OverviewLayout, slab: []u8) Overview {
+        return .{ .pixels = slab[self.offset..][0..self.length], .width = self.width, .height = self.height, .row_bytes = self.row_bytes, .reduction = self.reduction };
+    }
+};
 
 const Blocks = struct {
     first_column: usize,
@@ -181,7 +195,7 @@ pub const Plan = struct {
     pub fn extent(self: *const Plan) Extent {
         return .{ .width = self.header.width, .height = self.header.height };
     }
-    pub fn canPage(self: *const Plan, view: Paging) bool {
+    pub fn canPage(self: *const Plan, view: Viewport) bool {
         const header = self.header;
         if (header.orientation != 1 or view.width == 0 or view.height == 0) return false;
         const grid = Blocks.intersecting(Region.full(self.extent()), header);
@@ -233,26 +247,59 @@ pub const Plan = struct {
             .decoded = .{ .allocator = allocator, .slab = slab, .pixels = pixels[0 .. pixels.len - layout.row_bytes], .profile = profile, .width = header.width, .height = header.height, .row_bytes = layout.row_bytes, .raw_retirement = options.raw_retirement },
         };
     }
+    fn displayExtent(self: *const Plan) Extent {
+        return if (self.header.orientation >= 5) .{ .width = self.header.height, .height = self.header.width } else self.extent();
+    }
+
+    fn overviewLayout(self: *const Plan, options: Options) Failure!?OverviewLayout {
+        const view = options.overview orelse return null;
+        const header = self.header;
+        if (header.tiled or header.orientation != 1 or self.profile.len != 0 or view.width == 0 or view.height == 0) return null;
+        // Keep at least two overview samples per fitted pixel. Align the
+        // reduction to strip boundaries so workers write disjoint rows.
+        const fit_reduction = @max(header.width / view.width, header.height / view.height);
+        for ([_]Reduction{ .eight, .four, .two }) |reduction| {
+            const factor = reduction.factor();
+            if (fit_reduction < 2 * factor or header.block_h % factor != 0) continue;
+            const width = (@as(usize, header.width) + factor - 1) / factor;
+            const height = (@as(usize, header.height) + factor - 1) / factor;
+            const row_bytes = if (options.row_alignment == 64) try align64(width * 8) else width * 8;
+            const length = std.math.mul(usize, height, row_bytes) catch return null;
+            return .{ .offset = try align64(options.prefix_bytes), .length = length, .width = @intCast(width), .height = @intCast(height), .row_bytes = row_bytes, .reduction = reduction };
+        }
+        return null;
+    }
+
+    pub fn fullStorageBytes(self: *const Plan, options: Options) Failure!usize {
+        const extent_ = self.displayExtent();
+        const overview = try self.overviewLayout(options);
+        const prefix = try decodePrefix(options, overview);
+        return (try storageLayout(extent_.width, extent_.height, self.header.scratch_bytes, self.workerCount(options.workers, false), prefix, options.row_alignment, self.profile.len)).total;
+    }
+
     fn decodeImpl(self: *Plan, comptime measured: bool, comptime cropped: bool, allocator: std.mem.Allocator, options: Options, timings: ?*Timings, rectangle: if (cropped) Region else void) Failure!Decoded {
         const region = if (cropped) rectangle else Region{ .x = 0, .y = 0, .width = self.header.width, .height = self.header.height };
         if (options.no_cache and !platform.noCache(self.tif)) return error.UnreadableImage;
-        const width: usize = if (cropped) region.width else if (self.header.orientation >= 5) self.header.height else self.header.width;
-        const height: usize = if (cropped) region.height else if (self.header.orientation >= 5) self.header.width else self.header.height;
+        const extent_ = if (cropped) Extent{ .width = region.width, .height = region.height } else self.displayExtent();
+        const width = extent_.width;
+        const height = extent_.height;
         const top: usize = if (cropped) region.y else 0;
         const bottom: usize = if (cropped) @as(usize, region.y) + region.height else self.header.height;
         const first_block_row = top / self.header.block_h;
         const rows = (std.math.divCeil(usize, bottom, self.header.block_h) catch return error.InvalidDimensions) - first_block_row;
         const workers = if (cropped) @max(1, @min(options.workers, rows)) else self.workerCount(options.workers, measured);
-        const layout = try storageLayout(width, height, self.header.scratch_bytes, workers, options.prefix_bytes, options.row_alignment, self.profile.len);
+        const reduced = if (cropped) null else try self.overviewLayout(options);
+        const prefix = try decodePrefix(options, reduced);
+        const layout = try storageLayout(width, height, self.header.scratch_bytes, workers, prefix, options.row_alignment, self.profile.len);
         const allocation_started = if (measured) runtime.now() else 0;
         const slab: []align(64) u8 = if (options.poison_allocation) allocator.alignedAlloc(u8, .fromByteUnits(64), layout.total) catch return error.OutOfMemory else allocation: {
             const pointer = allocator.rawAlloc(layout.total, .fromByteUnits(64), @returnAddress()) orelse return error.OutOfMemory;
             break :allocation @as([*]align(64) u8, @alignCast(pointer))[0..layout.total];
         };
         errdefer if (options.raw_retirement) allocator.rawFree(slab, .fromByteUnits(64), @returnAddress()) else allocator.free(slab);
-        const prefix = try align64(options.prefix_bytes);
+        const overview = if (reduced) |value| value.bind(slab) else null;
         const pixels = slab[prefix..][0..layout.pixel_bytes];
-        const profile = slab[prefix + layout.pixel_bytes ..][0..self.profile.len];
+        const profile = slab[layout.profile_offset..][0..self.profile.len];
         @memcpy(profile, self.profile);
         const cursor: *std.atomic.Value(usize) = @ptrCast(@alignCast(slab[layout.context_offset..].ptr));
         cursor.* = .init(first_block_row * self.header.block_h);
@@ -266,6 +313,7 @@ pub const Plan = struct {
             .no_cache = options.no_cache,
             .first_row = @intCast((first_block_row + rows * lane / workers) * self.header.block_h),
             .end_row = @intCast(if (options.dynamic) bottom else @min(bottom, (first_block_row + rows * (lane + 1) / workers) * self.header.block_h)),
+            .overview = overview,
             .next_row = if (options.dynamic) cursor else null,
             .simd_predictor = use_simd,
             .width = self.header.width,
@@ -302,10 +350,17 @@ pub const Plan = struct {
             timings.?.decode_wall_ms = (runtime.now() - decode_started) * 1000;
         }
         try self.validateHandle(self.tif);
-        return .{ .allocator = allocator, .slab = slab, .pixels = pixels, .profile = profile, .width = @intCast(width), .height = @intCast(height), .row_bytes = layout.row_bytes, .raw_retirement = options.raw_retirement };
+        return .{ .overview = overview, .allocator = allocator, .slab = slab, .pixels = pixels, .profile = profile, .width = width, .height = height, .row_bytes = layout.row_bytes, .raw_retirement = options.raw_retirement };
     }
 };
 pub const Decoded = @import("pixel_storage").Decoded;
+pub const Overview = @import("pixel_storage").Overview;
+pub const Reduction = @import("pixel_storage").Reduction;
+
+fn decodePrefix(options: Options, overview: ?OverviewLayout) Failure!usize {
+    if (overview) |value| return align64(std.math.add(usize, value.offset, value.length) catch return error.SizeOverflow);
+    return align64(options.prefix_bytes);
+}
 pub const Paged = struct { decoded: Decoded, pages: *Pages };
 
 /// The image's render worker owns this state. Each block is written at most
@@ -402,6 +457,7 @@ pub const Pages = struct {
 };
 
 const BlockWork = struct {
+    overview: ?Overview = null,
     plan: *const Plan,
     cancel: ?*const std.atomic.Value(bool) = null,
     simd_predictor: bool = false,
@@ -495,6 +551,11 @@ fn decodeBlocks(comptime measured: bool, comptime cropped: bool, comptime paged:
                 const values: [*]u16 = @ptrCast(@alignCast(scratch.ptr));
                 for (0..rows) |row| @import("predictor.zig").rgb16(values[row * @as(usize, block_w) * 3 ..][0 .. @as(usize, columns) * 3]);
             }
+            if (!cropped and !paged) if (work.overview) |overview| {
+                switch (overview.reduction) {
+                    inline else => |reduction| downsampleStrip(reduction.factor(), overview, by, rows, width, raw),
+                }
+            };
             if (cropped or orientation == 1) {
                 const region = if (cropped) work.region else Region{ .x = 0, .y = 0, .width = width, .height = height };
                 const x = @max(bx, region.x);
@@ -527,6 +588,44 @@ fn decodeBlocks(comptime measured: bool, comptime cropped: bool, comptime paged:
 // Rotated output traverses distant rows in the naïve pixel loop. Small
 // transpose blocks keep source and destination cache lines useful together.
 // Specialize orientation once per stored block, not once per source pixel.
+// The table fits in L1. Quantize source samples before conversion to keep
+// the same table hot on every worker. The overview stores linear RGB16.
+const srgb_to_linear = blk: {
+    @setEvalBranchQuota(8000000);
+    var table: [4096]u16 = undefined;
+    for (&table, 0..) |*value, i| {
+        const encoded = @as(f64, @floatFromInt(i)) / 4095;
+        const linear = if (encoded <= 0.04045) encoded / 12.92 else std.math.pow(f64, (encoded + 0.055) / 1.055, 2.4);
+        value.* = @intFromFloat(@round(linear * 65535));
+    }
+    break :blk table;
+};
+
+fn downsampleStrip(comptime factor: usize, overview: Overview, top: usize, rows: usize, width: usize, raw: [*]const u16) void {
+    const stride = overview.row_bytes / 2;
+    const destination: [*]u16 = @ptrCast(@alignCast(overview.pixels.ptr));
+    var y: usize = 0;
+    while (y < rows) : (y += factor) {
+        const dest = destination + ((top + y) / factor) * stride;
+        const sample_rows: usize = @min(factor, rows - y);
+        var x: usize = 0;
+        while (x < width) : (x += factor) {
+            const sample_columns: usize = @min(factor, width - x);
+            var sums: @Vector(3, u32) = @splat(0);
+            for (0..sample_rows) |dy| {
+                const row = raw + ((y + dy) * width + x) * 3;
+                for (0..sample_columns) |dx| {
+                    const pixel = row + dx * 3;
+                    sums += @Vector(3, u32){ srgb_to_linear[pixel[0] >> 4], srgb_to_linear[pixel[1] >> 4], srgb_to_linear[pixel[2] >> 4] };
+                }
+            }
+            const count: u32 = @intCast(sample_rows * sample_columns);
+            dest[(x / factor) * 4 ..][0..4].* = .{ @intCast(sums[0] / count), @intCast(sums[1] / count), @intCast(sums[2] / count), 65535 };
+        }
+        @memset(dest[@as(usize, overview.width) * 4 .. stride], 0);
+    }
+}
+
 fn orientBlock(comptime orientation: u16, work: *const BlockWork, raw: [*]const u16, bx: usize, by: usize, rows: usize, columns: usize) void {
     const stride = work.row_bytes / 2;
     const out_width: usize = if (orientation >= 5) work.height else work.width;
@@ -658,4 +757,55 @@ test "paged TIFF fills only missing tiles and completes in the original allocati
     defer reference.deinit();
     try std.testing.expectEqualSlices(u8, reference.pixels, paged.decoded.pixels);
     try std.testing.expectEqual(@as(usize, 1), allocator.alloc_index);
+}
+
+test "TIFF overview averages partial blocks without changing the full pixels or allocation count" {
+    var path: ["/tmp/yekk-tiff-XXXXXX".len:0]u8 = "/tmp/yekk-tiff-XXXXXX".*;
+    const fd = system.mkstemp(&path);
+    try std.testing.expect(fd >= 0);
+    defer _ = system.unlink(&path);
+    const width = 17;
+    const height = 9;
+    {
+        const writer = c.TIFFFdOpen(fd, &path, "w") orelse {
+            _ = system.close(fd);
+            return error.DecodeFailed;
+        };
+        defer c.TIFFClose(writer);
+        try std.testing.expect(c.TIFFSetField(writer, 256, @as(u32, width)) == 1);
+        try std.testing.expect(c.TIFFSetField(writer, 257, @as(u32, height)) == 1);
+        try std.testing.expect(c.TIFFSetField(writer, 258, @as(c_int, 16)) == 1);
+        try std.testing.expect(c.TIFFSetField(writer, 262, @as(c_int, 2)) == 1);
+        try std.testing.expect(c.TIFFSetField(writer, 277, @as(c_int, 3)) == 1);
+        try std.testing.expect(c.TIFFSetField(writer, 278, @as(u32, 4)) == 1);
+        try std.testing.expect(c.TIFFSetField(writer, 284, @as(c_int, 1)) == 1);
+        for (0..height) |y| {
+            var row: [width * 3]u16 = undefined;
+            for (0..width) |x| row[x * 3 ..][0..3].* = .{ if ((x + y) % 2 == 0) 65535 else 0, 65535, 0 };
+            try std.testing.expect(c.TIFFWriteScanline(writer, &row, @intCast(y), 0) == 1);
+        }
+    }
+    var plan = (try Plan.open(std.mem.span(@as([*:0]const u8, &path)))).?;
+    defer plan.deinit();
+    const base = try plan.decode(false, std.testing.allocator, .{}, null);
+    defer base.deinit();
+    var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var timings: Timings = .{};
+    const decoded = try plan.decode(true, allocator.allocator(), .{ .overview = .{ .width = 2, .height = 2 }, .workers = 2 }, &timings);
+    defer decoded.deinit();
+    try std.testing.expectEqualSlices(u8, base.pixels, decoded.pixels);
+    try std.testing.expectEqual(@as(usize, 1), allocator.alloc_index);
+    const overview = decoded.overview orelse return error.MissingOverview;
+    try std.testing.expectEqual(Reduction.four, overview.reduction);
+    try std.testing.expectEqual(@as(u32, 5), overview.width);
+    try std.testing.expectEqual(@as(u32, 3), overview.height);
+    const samples: [*]const u16 = @ptrCast(@alignCast(overview.pixels.ptr));
+    for (0..overview.height) |y| {
+        const line = samples[y * overview.row_bytes / 2 ..][0 .. overview.row_bytes / 2];
+        for (0..overview.width) |x| {
+            const red: u16 = if (x == 4 and y == 2) 65535 else 32767;
+            try std.testing.expectEqualSlices(u16, &.{ red, 65535, 0, 65535 }, line[x * 4 ..][0..4]);
+        }
+        try std.testing.expect(std.mem.allEqual(u16, line[@as(usize, overview.width) * 4 ..], 0));
+    }
 }

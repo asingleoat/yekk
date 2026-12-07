@@ -2,7 +2,27 @@
 const std = @import("std");
 const system = @import("system");
 pub const Order = enum { rgba, argb };
+pub const Reduction = enum(u8) {
+    two = 2,
+    four = 4,
+    eight = 8,
+
+    pub fn factor(self: Reduction) usize {
+        return @backingInt(self);
+    }
+    pub fn level(self: Reduction) usize {
+        return @ctz(self.factor());
+    }
+};
+pub const Overview = struct {
+    pixels: []u8,
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    reduction: Reduction,
+};
 pub const Decoded = struct {
+    overview: ?Overview = null,
     order: Order = .rgba,
     bits_per_component: u8 = 16,
     allocator: std.mem.Allocator,

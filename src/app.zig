@@ -951,14 +951,18 @@ fn start(job: *Job, id: usize, intent: DecodeIntent) bool {
         s.geometry
     else
         core.View.initial(s.settings.fit, s.cli.zoom);
-    if (!job.aggressive and edge == 0 and (view.startsAtDetail(s.cli.zoom) or
-        (s.settings.keep_view and s.current != null and view.scale >= 1)))
-    {
+    if (edge == 0) {
         const vp = viewport();
-        job.limits.tiff_paging = .{
+        const pixels: @import("tiff_pixels").Viewport = .{
             .width = @intFromFloat(@max(1, @min(16384, @round(vp.width)))),
             .height = @intFromFloat(@max(1, @min(16384, @round(vp.height)))),
         };
+        const detail = view.startsAtDetail(s.cli.zoom) or (s.settings.keep_view and s.current != null and view.scale >= 1);
+        if (!job.aggressive and detail) {
+            job.limits.tiff_view = .{ .detail = pixels };
+        } else if (!detail and !s.nearest) {
+            job.limits.tiff_view = .{ .overview = pixels };
+        }
     }
     s.decode_count += 1;
     control.active_decodes += 1;

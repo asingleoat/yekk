@@ -409,15 +409,18 @@ fn buildView(image: *Image, view: View, format: ViewFormat) !Canvas {
             density *= 0.5;
         }
         if (level > 0) {
-            if (image.levels[level] == null) {
-                var finer = level;
-                while (finer > 0) {
-                    finer -= 1;
-                    if (image.levels[finer]) |cached| {
-                        source = cached;
-                        break;
-                    }
+            var finer = level;
+            while (finer > 0) : (finer -= 1) {
+                if (image.levels[finer]) |cached| {
+                    source = cached;
+                    break;
                 }
+                if (image.tiff_overview) |overview| if (overview.level == finer) {
+                    source = overview.image;
+                    break;
+                };
+            }
+            if (finer != level) {
                 var relative: f64 = 1;
                 for (finer..level) |_| relative *= 0.5;
                 try check(c.vips_resize(source, &resized, relative, "kernel", @as(c_int, c.VIPS_KERNEL_LANCZOS3), @as(?*anyopaque, null)));
@@ -426,8 +429,8 @@ fn buildView(image: *Image, view: View, format: ViewFormat) !Canvas {
                 defer image_api.releaseTemporary(bytes);
                 image.levels[level] = c.vips_image_copy_memory(resized) orelse return error.OutOfMemory;
                 t.clear(&resized);
+                source = image.levels[level].?;
             }
-            source = image.levels[level].?;
             scale /= density;
         }
     } else if (scale < 1) {
