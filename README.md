@@ -16,6 +16,26 @@ Download macOS and Linux binaries from [Releases](https://github.com/asingleoat/
 Yekk 0.2.10 prepares fit and 100% views faster on macOS. See the
 [viewport benchmark](docs/performance.md#macos).
 
+### Very large TIFF benchmark
+
+Each pair gives the time from launch to a fitted view and the time from a
+separate launch to a 100% view.
+
+| TIFF | Yekk 0.2.11 | feh 3.13.1 | imv 5.0.1 |
+| --- | ---: | ---: | ---: |
+| 239 MP (control) | 0.40 s / 114 ms | 3.80 s / 3.48 s | 4.14 s / 4.10 s |
+| 604 MP, 1.13 GB | 0.55 s / 114 ms | 6.56 s / 5.70 s | Segmentation fault |
+| 1.63 GP, 2.84 GB | 1.50 s / 169 ms | Loader error | Segmentation fault |
+| 3.20 GP, 5.02 GB | 2.28 s / 147 ms | Loader error | Segmentation fault |
+
+On the 3.20 GP scan, Yekk used 442 MiB of peak RAM when opened at 100% and
+12.7 GiB when opened fitted. After the fitted view appeared, switching to
+100% took 9–19 ms.
+
+The control scan uses 16 bits per channel. The larger scans use 8 bits per
+channel. The table shows the fastest of four runs on Linux with a Ryzen 9
+7950X, a 960×640 X11 window, software rendering and a warm OS file cache.
+
 ### Large TIFFs
 
 Yekk 0.2.9 supports fit and paged detail views for large 8-bit RGB TIFFs.
