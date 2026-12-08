@@ -1,24 +1,11 @@
 //! Worker-only color-managed rendering. Completed native surfaces contain
 //! viewport pixels, never the entire high-resolution source.
 const std = @import("std");
-const objc = @import("objc");
 const n = @import("platform/native.zig");
 const Image = @import("image.zig").Image;
 const tiff = @import("tiff_pixels");
-const Extent = @import("raster").Extent;
+const Overview = @import("image.zig").TiffOverview;
 const sampling = @import("viewport_sampling.zig");
-const O = objc.Object;
-extern "c" var kCIFormatRGBAh: c_int;
-extern "c" var kCIFormatRGBAf: c_int;
-extern "c" var kCIContextMemoryLimit: n.Ref;
-extern "c" fn CGColorSpaceCopyPropertyList(n.Ref) ?n.Ref;
-extern "c" fn MTLCreateSystemDefaultDevice() ?n.Ref;
-extern "c" var kCIContextWorkingFormat: n.Ref;
-extern "c" var kCIContextCacheIntermediates: n.Ref;
-extern "c" var kCIContextWorkingColorSpace: n.Ref;
-extern "c" var kCIContextUseSoftwareRenderer: n.Ref;
-extern "c" var kCGColorSpaceExtendedLinearSRGB: n.Ref;
-extern "c" fn dispatch_once_f(*isize, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
 pub const Purpose = @import("image.zig").SurfacePurpose;
 pub const Surface = @import("image.zig").Surface;
 pub const Request = @import("image.zig").RenderRequest;
@@ -28,29 +15,15 @@ pub const Decode = struct {
     blocks: ?*usize = null,
 };
 
-fn releaseCropOwner(info: ?*anyopaque, _: ?*const anyopaque, _: usize) callconv(.c) void {
-    n.CFRelease(info.?);
-}
+extern "c" fn pthread_main_np() c_int;
+extern "c" fn free(?*anyopaque) callconv(.c) void;
 
-fn cropImage(image: *Image, region: tiff.Region) !n.Ref {
-    // The cropped provider borrows initialized pixels and pins the original
-    // provider, which owns the slab until the last native reader is gone.
-    const row_bytes = n.CGImageGetBytesPerRow(image.native);
-    const pixel_bytes = image.bits_per_component / 2;
-    const offset = image.pixel_offset + @as(usize, region.y) * row_bytes + @as(usize, region.x) * pixel_bytes;
-    const slab = image.slab orelse return error.RenderFailed;
-    const owner = n.CFRetain(image.native);
-    const provider = n.CGDataProviderCreateWithData(@constCast(owner), slab[offset..].ptr, @as(usize, region.height) * row_bytes, releaseCropOwner) orelse {
-        n.CFRelease(owner);
-        return error.OutOfMemory;
-    };
-    defer n.CFRelease(provider);
-    return n.CGImageCreate(region.width, region.height, image.bits_per_component, pixel_bytes * 8, row_bytes, n.CGImageGetColorSpace(image.native) orelse return error.RenderFailed, n.CGImageGetBitmapInfo(image.native), provider, null, true, 0) orelse error.RenderFailed;
-}
-
-fn releaseViewport(_: ?*anyopaque, data: ?*const anyopaque, len: usize) callconv(.c) void {
-    const pixels: [*]u8 = @ptrCast(@constCast(data.?));
-    std.heap.c_allocator.free(pixels[0..len]);
+fn releaseViewport(_: ?*anyopaque, data: ?*const anyopaque, _: usize) callconv(.c) void {
+    // A layer can retire the provider after the application drops its pin.
+    // The provider data was allocated by the C allocator.
+    if (pthread_main_np() != 0) {
+        n.dispatch_async_f(n.dispatch_get_global_queue(0x11, 0), @constCast(data), free);
+    } else free(@constCast(data));
 }
 
 /// Map backing-pixel centers to the original TIFF grid. Keep the source ICC
@@ -96,51 +69,6 @@ fn nearestTiffViewport(image: *const Image, request: Request, cancel: ?*const st
     return n.CGImageCreate(request.width, request.height, image.bits_per_component, pixel_bytes * 8, stride, color, bitmap, provider, null, false, 0) orelse error.RenderFailed;
 }
 
-/// Limit native color conversion and filtering to overlapping source crops.
-/// The clips assign each destination pixel to one tile.
-fn filteredTiffViewport(image: *Image, request: Request, region: tiff.Region, color: n.Ref, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
-    const context = n.CGBitmapContextCreate(null, request.width, request.height, 32, 0, color, 0x2101) orelse return error.OutOfMemory;
-    defer n.CFRelease(context);
-    n.CGContextConcatCTM(context, request.transform);
-    n.CGContextSetShouldAntialias(context, false);
-    n.CGContextSetInterpolationQuality(context, 3);
-
-    // Work on small crops so native profile conversion uses bounded scratch.
-    const tile = 1024;
-    const t = request.transform;
-    const scale = @min(@sqrt(t.a * t.a + t.b * t.b), @sqrt(t.c * t.c + t.d * t.d));
-    if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidViewport;
-    const border: u32 = @intFromFloat(@min(tile, @ceil(4 / scale)));
-    const right = region.x + region.width;
-    const bottom = region.y + region.height;
-    var y = region.y;
-    while (y < bottom) {
-        const height = @min(tile, bottom - y);
-        var x = region.x;
-        while (x < right) {
-            if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
-            const width = @min(tile, right - x);
-            const left = @max(region.x, x -| border);
-            const top = @max(region.y, y -| border);
-            const crop: tiff.Region = .{
-                .x = left,
-                .y = top,
-                .width = @min(right, (x + width) +| border) - left,
-                .height = @min(bottom, (y + height) +| border) - top,
-            };
-            const native = try cropImage(image, crop);
-            defer n.CFRelease(native);
-            n.CGContextSaveGState(context);
-            n.CGContextClipToRect(context, n.rect(@floatFromInt(x), @floatFromInt(image.height - y - height), @floatFromInt(width), @floatFromInt(height)));
-            n.CGContextDrawImage(context, n.rect(@floatFromInt(crop.x), @floatFromInt(image.height - crop.y - crop.height), @floatFromInt(crop.width), @floatFromInt(crop.height)), native);
-            n.CGContextRestoreGState(context);
-            x += width;
-        }
-        y += height;
-    }
-    return n.CGBitmapContextCreateImage(context) orelse error.RenderFailed;
-}
-
 fn prepareTiffRegion(image: *Image, region: tiff.Region, decode: Decode, needs_overview: bool) !void {
     const pages = image.tiff_pages orelse return;
     const missing = try pages.missing(region);
@@ -153,120 +81,59 @@ fn prepareTiffRegion(image: *Image, region: tiff.Region, decode: Decode, needs_o
     if (needs_overview) try pages.prepareOverview(decode.workers, decode.cancel);
 }
 
-fn prepareSampledTiff(image: *Image, request: Request, decode: Decode, axis_aligned: bool) !Surface {
-    const t = request.transform;
-    const extent: Extent = .{ .width = image.width, .height = image.height };
-    const full = tiff.Region.full(extent);
-    const origin_y = @as(f64, @floatFromInt(request.height)) - t.ty - t.d * @as(f64, @floatFromInt(extent.height));
-    const overview = if (image.tiff_overview) |candidate| select: {
-        const factor: f64 = @floatFromInt(candidate.reduction.factor());
-        if (request.nearest or t.a * factor > 1) break :select null;
-        break :select candidate;
-    } else null;
-    const region = if (axis_aligned and overview == null)
-        tiff.Region.coveringView(extent, .{ .width = request.width, .height = request.height }, t.tx, origin_y, t.a) orelse full
-    else
-        full;
-    try prepareTiffRegion(image, region, decode, overview != null);
-    const native = if (request.nearest)
-        try nearestTiffViewport(image, request, decode.cancel)
-    else
-        try sampleTiff(image, request, origin_y, overview != null, decode.cancel);
-    return .{ .request = request, .storage = .{ .bitmap = native } };
-}
-
-fn sampleTiff(image: *Image, request: Request, origin_y: f64, use_overview: bool, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+fn sample(image: *const Image, request: Request, viewport: sampling.View, reduced: ?Overview, color: n.Ref, decode: Decode) !n.Ref {
     const stride = @as(usize, request.width) * @sizeOf([4]u16);
     const pixels = try std.heap.c_allocator.alignedAlloc(u8, .of(u16), stride * request.height);
     var owned = true;
     errdefer if (owned) std.heap.c_allocator.free(pixels);
-    const factor: f64 = if (use_overview) @floatFromInt(image.tiff_overview.?.reduction.factor()) else 1;
-    const source: sampling.Source = if (use_overview) .{
-        .pixels = image.tiff_overview.?.pixels,
-        .width = n.CGImageGetWidth(image.tiff_overview.?.image),
-        .height = n.CGImageGetHeight(image.tiff_overview.?.image),
-        .row_bytes = n.CGImageGetBytesPerRow(image.tiff_overview.?.image),
-        .format = .linear16,
-        .content = .{
-            .width = @as(f64, @floatFromInt(image.width)) / factor,
-            .height = @as(f64, @floatFromInt(image.height)) / factor,
-        },
+    var view = viewport;
+    const source: sampling.Source = if (reduced) |overview| overview: {
+        const factor: f64 = @floatFromInt(overview.reduction.factor());
+        view.scale *= factor;
+        break :overview .{
+            .pixels = overview.pixels,
+            .width = n.CGImageGetWidth(overview.image),
+            .height = n.CGImageGetHeight(overview.image),
+            .row_bytes = n.CGImageGetBytesPerRow(overview.image),
+            .format = if (overview.source_profile) .srgb16 else .linear16,
+            .content = .{
+                .width = @as(f64, @floatFromInt(image.width)) / factor,
+                .height = @as(f64, @floatFromInt(image.height)) / factor,
+            },
+        };
     } else .{
-        .pixels = (image.slab orelse return error.RenderFailed)[image.pixel_offset..][0..image.decoded_bytes],
+        .pixels = image.ownedPixels() orelse return error.RenderFailed,
         .width = image.width,
         .height = image.height,
         .row_bytes = n.CGImageGetBytesPerRow(image.native),
-        .format = .srgb8,
+        .format = if (image.bits_per_component == 16) .srgb16 else if (n.CGImageGetBitmapInfo(image.native) & 0x1f == 6) .xrgb8 else .srgb8,
     };
-    try sampling.render(source, .{
-        .width = request.width,
-        .height = request.height,
-        .scale = request.transform.a * factor,
-        .origin_x = request.transform.tx,
-        .origin_y = origin_y,
-    }, std.mem.bytesAsSlice([4]u16, pixels), cancel);
+    try sampling.render(source, view, std.mem.bytesAsSlice([4]u16, pixels), decode.workers, decode.cancel);
     const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
     owned = false;
     defer n.CFRelease(provider);
-    const color = n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) orelse return error.OutOfMemory;
-    defer n.CFRelease(color);
     return n.CGImageCreate(request.width, request.height, 16, 64, stride, color, 0x1001, provider, null, false, 0) orelse error.RenderFailed;
 }
 
-pub fn samplerRequested() bool {
-    const value = @import("system").getenv("YEKK_VIEWPORT_SAMPLER") orelse return false;
-    return std.mem.eql(u8, std.mem.span(value), "1");
-}
-
 pub const Renderer = struct {
-    once: isize = 0,
-    context: O = .{ .value = null },
-    color: ?n.Ref = null,
-    surface_color: ?n.Ref = null,
-    software: bool = false,
-    viewport_sampler: bool = false,
-    input_limit: n.Size = .{ .width = 0, .height = 0 },
-    device_budget_bytes: u64 = 0,
-    shared_frames: std.atomic.Value(usize) = .init(0),
-    shared_enabled: std.atomic.Value(bool) = .init(true),
-    ready: std.atomic.Value(bool) = .init(false),
-    pub fn deinit(self: *Renderer) void {
-        self.context.release();
-        if (self.surface_color) |color| n.CFRelease(color);
-        if (self.color) |color| n.CFRelease(color);
+    linear: n.Ref,
+    linear_p3: n.Ref,
+    workers: usize,
+
+    pub fn init() !Renderer {
+        const linear = n.CGColorSpaceCreateWithName(n.kCGColorSpaceExtendedLinearSRGB) orelse return error.OutOfMemory;
+        errdefer n.CFRelease(linear);
+        const linear_p3 = n.CGColorSpaceCreateWithName(n.kCGColorSpaceLinearDisplayP3) orelse return error.OutOfMemory;
+        return .{ .linear = linear, .linear_p3 = linear_p3, .workers = n.performanceCores() };
     }
-    fn initialize(context: ?*anyopaque) callconv(.c) void {
-        const self: *Renderer = @ptrCast(@alignCast(context.?));
-        self.color = n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
-        const color = self.color orelse return;
-        self.surface_color = CGColorSpaceCopyPropertyList(color);
-        var format: c_int = kCIFormatRGBAf;
-        const number = n.CFNumberCreate(null, 3, &format) orelse return;
-        defer n.CFRelease(number);
-        // Let the system choose the GPU. Use that same device's reported
-        // working-set guidance for Core Image, rather than a fixed MB quota or
-        // a fraction of host RAM (which is inappropriate for discrete GPUs).
-        const device_ref = if (self.software) null else MTLCreateSystemDefaultDevice();
-        const device: O = .{ .value = if (device_ref) |ref| @ptrCast(@alignCast(@constCast(ref))) else null };
-        defer device.release();
-        const budget = if (device.value != null) device.msgSend(u64, "recommendedMaxWorkingSetSize", .{}) else 0;
-        var megabytes: i64 = @intCast(budget / (1024 * 1024));
-        const memory = if (megabytes > 0) n.CFNumberCreate(null, 4, &megabytes) else null;
-        defer if (memory) |value| n.CFRelease(value);
-        if (memory != null) self.device_budget_bytes = budget;
-        const keys = [_]n.Ref{ kCIContextWorkingFormat, kCIContextCacheIntermediates, kCIContextWorkingColorSpace, kCIContextUseSoftwareRenderer, kCIContextMemoryLimit };
-        const values = [_]n.Ref{ number, n.kCFBooleanTrue, color, if (self.software) n.kCFBooleanTrue else n.kCFBooleanFalse, memory orelse number };
-        const options = n.CFDictionaryCreate(null, &keys, &values, if (memory != null) keys.len else keys.len - 1, &n.kCFTypeDictionaryKeyCallBacks, &n.kCFTypeDictionaryValueCallBacks) orelse return;
-        defer n.CFRelease(options);
-        const allocated = objc.getClass("CIContext").?.msgSend(O, "alloc", .{});
-        self.context = if (device.value != null) allocated.msgSend(O, "initWithMTLDevice:options:", .{ device, options }) else allocated.msgSend(O, "initWithOptions:", .{options});
-        if (self.context.value != null) {
-            self.input_limit = self.context.msgSend(n.Size, "inputImageMaximumSize", .{});
-            self.ready.store(true, .release);
-        }
+
+    pub fn deinit(self: *const Renderer) void {
+        n.CFRelease(self.linear);
+        n.CFRelease(self.linear_p3);
     }
+
     /// Synchronous adapter for headless callers that also own their cache.
-    pub fn render(self: *Renderer, image: *Image, request: Request, purpose: Purpose) !n.Ref {
+    pub fn render(self: *const Renderer, image: *Image, request: Request, purpose: Purpose) !n.Ref {
         if (image.cachedSurface(request)) |surface| {
             if (purpose == .overview) if (image.protectOverview(surface)) |previous| n.CFRelease(previous.native());
             return surface;
@@ -277,101 +144,288 @@ pub const Renderer = struct {
     }
     /// Returns an owned immutable surface. One worker per image; no mutation of
     /// completed caches, so the UI can publish existing hits during this work.
-    pub fn prepare(self: *Renderer, image: *Image, request: Request) !Surface {
-        return self.prepareScheduled(image, request, .{});
+    pub fn prepare(self: *const Renderer, image: *Image, request: Request) !Surface {
+        return self.prepareScheduled(image, request, .{ .workers = self.workers });
     }
-    pub fn prepareScheduled(self: *Renderer, image: *Image, request: Request, decode: Decode) !Surface {
-        if (request.width == 0 or request.height == 0 or request.width > 16384 or request.height > 16384) return error.InvalidViewport;
-        const t = request.transform;
-        const axis_aligned = t.a == t.d and t.b == 0 and t.c == 0 and t.a > 0 and std.math.isFinite(t.a);
-        if (self.viewport_sampler and image.backend == .libtiff and
-            (request.nearest or (image.tiff_srgb and image.bits_per_component == 8 and axis_aligned)))
-            return prepareSampledTiff(image, request, decode, axis_aligned);
+    pub fn prepareScheduled(self: *const Renderer, image: *Image, request: Request, decode: Decode) !Surface {
+        const view = try View.init(request, image.width, image.height);
+        try checkCancellation(decode.cancel);
 
-        dispatch_once_f(&self.once, self, initialize);
-        if (self.context.value == null) return error.RendererUnavailable;
-        var transform = t;
-        var crop: ?n.Ref = null;
-        defer if (crop) |value| n.CFRelease(value);
-        const overview = if (image.tiff_overview) |value| select: {
-            const factor: f64 = @floatFromInt(value.reduction.factor());
-            break :select if (axis_aligned and !request.nearest and transform.a * factor <= 1 and
-                self.acceptsInput(n.CGImageGetWidth(value.image), n.CGImageGetHeight(value.image))) value else null;
-        } else null;
-        if (image.backend == .libtiff) {
-            const extent: Extent = .{ .width = image.width, .height = image.height };
-            const full = tiff.Region.full(extent);
-            const region = if (axis_aligned and overview == null)
-                tiff.Region.coveringView(extent, .{ .width = request.width, .height = request.height }, transform.tx, @as(f64, @floatFromInt(request.height)) - transform.ty - transform.d * @as(f64, @floatFromInt(extent.height)), transform.a) orelse full
-            else
-                full;
-            try prepareTiffRegion(image, region, decode, overview != null);
-            if (overview == null and !self.acceptsInput(region.width, region.height)) {
-                const native = if (request.nearest)
-                    try nearestTiffViewport(image, request, decode.cancel)
-                else
-                    try filteredTiffViewport(image, request, region, self.color.?, decode.cancel);
-                return .{ .request = request, .storage = .{ .bitmap = native } };
-            }
-            if (!std.meta.eql(region, full)) {
-                crop = try cropImage(image, region);
-                transform.tx += transform.a * @as(f64, @floatFromInt(region.x));
-                transform.ty += transform.d * @as(f64, @floatFromInt(extent.height - region.y - region.height));
-            }
-        }
-        var alternate = crop;
-        var image_bounds: ?n.Rect = null;
-        if (overview) |value| {
-            const factor: f64 = @floatFromInt(value.reduction.factor());
-            const width: f64 = @floatFromInt(image.width);
-            const height: f64 = @floatFromInt(image.height);
-            const reduced_height: f64 = @floatFromInt(n.CGImageGetHeight(value.image));
-            // Keep the original grid from the top-left corner. Clip the
-            // partial blocks at the right and bottom to the source extent.
-            image_bounds = n.rect(transform.tx, transform.ty, transform.a * width, transform.d * height);
-            transform.ty -= transform.d * (factor * reduced_height - height);
-            transform.a *= factor;
-            transform.d *= factor;
-            alternate = value.image;
-        }
-        const input: O = if (alternate) |native| cropped: {
-            break :cropped objc.getClass("CIImage").?.msgSend(O, "alloc", .{}).msgSend(O, "initWithCGImage:", .{native});
-        } else original: {
-            if (image.ci_source) |source| break :original .{ .value = @ptrCast(@alignCast(@constCast(source))) };
-            const created = objc.getClass("CIImage").?.msgSend(O, "alloc", .{}).msgSend(O, "initWithCGImage:", .{image.native});
-            if (created.value == null) return error.RenderFailed;
-            image.ci_source = @ptrCast(created.value.?);
-            break :original created;
+        const overview = view.overview(image, request.nearest);
+        if (image.tiff_pages != null) if (view.region) |region| {
+            const needed = if (overview != null) tiff.Region.full(.{ .width = image.width, .height = image.height }) else region;
+            try prepareTiffRegion(image, needed, decode, overview != null);
         };
-        defer if (alternate != null) input.release();
-        if (input.value == null) return error.RenderFailed;
-        const sampled = if (request.nearest) input.msgSend(O, "imageBySamplingNearest", .{}) else input;
-        var transformed = sampled.msgSend(O, "imageByApplyingTransform:highQualityDownsample:", .{ transform, !request.nearest });
-        if (image_bounds) |rect| transformed = transformed.msgSend(O, "imageByCroppingToRect:", .{rect});
-        const bounds = n.rect(0, 0, @floatFromInt(request.width), @floatFromInt(request.height));
-        const clear_color = objc.getClass("CIColor").?.msgSend(O, "colorWithRed:green:blue:alpha:", .{ @as(f64, 0), @as(f64, 0), @as(f64, 0), @as(f64, 0) });
-        const clear = objc.getClass("CIImage").?.msgSend(O, "imageWithColor:", .{clear_color}).msgSend(O, "imageByCroppingToRect:", .{bounds});
-        const composite = transformed.msgSend(O, "imageByCompositingOverImage:", .{clear}).msgSend(O, "imageByCroppingToRect:", .{bounds});
-        const shared = if (!self.software and self.surface_color != null and self.shared_enabled.load(.acquire)) @import("platform/render_surface.zig").render(self.context, composite, bounds, self.color.?, self.surface_color.?) else null;
-        if (!self.software) {
-            if (shared != null) {
-                _ = self.shared_frames.fetchAdd(1, .monotonic);
-            } else self.shared_enabled.store(false, .release);
+        if (view.copyRegion(image)) |region| {
+            if (image.packed_color != null)
+                return .{ .request = request, .image = try cropPacked(image, region, decode.cancel) };
         }
-        const completed: Surface = .{ .request = request, .storage = if (shared) |value| .{ .shared = .{ .image = value.image, .display = value.display } } else .{ .bitmap = self.context.msgSend(?n.Ref, "createCGImage:fromRect:format:colorSpace:deferred:", .{ composite, bounds, kCIFormatRGBAh, self.color.?, false }) orelse return error.RenderFailed } };
-        return completed;
-    }
-
-    fn acceptsInput(self: *const Renderer, width: usize, height: usize) bool {
-        return (self.input_limit.width <= 0 or @as(f64, @floatFromInt(width)) <= self.input_limit.width) and
-            (self.input_limit.height <= 0 or @as(f64, @floatFromInt(height)) <= self.input_limit.height);
-    }
-
-    pub fn clearCaches(self: *Renderer) void {
-        // Pressure before the first render must not allocate a GPU context.
-        if (!self.ready.load(.acquire)) return;
-        self.context.msgSend(void, "clearCaches", .{});
-        // A transient failure must not permanently disable the shared path.
-        self.shared_enabled.store(true, .release);
+        if (image.backend == .libtiff and view.region != null and (request.nearest or view.integerAligned()))
+            return .{ .request = request, .image = try nearestTiffViewport(image, request, decode.cancel) };
+        if (!request.nearest and view.region != null) if (view.sample_view) |grid| {
+            const color = switch (image.packed_color orelse .profile) {
+                .srgb => self.linear,
+                .display_p3 => self.linear_p3,
+                .profile => null,
+            };
+            if (color) |linear| return .{ .request = request, .image = try sample(image, request, grid, overview, linear, decode) };
+        };
+        if (image.backend == .libtiff) {
+            const context = try viewportContext(request, self.linear);
+            defer n.CFRelease(context);
+            if (view.region) |region| {
+                if (overview) |reduced| {
+                    n.CGContextClipToRect(context, imageRect(image.native));
+                    const factor: f64 = @floatFromInt(reduced.reduction.factor());
+                    const size = imageRect(reduced.image).size;
+                    const height = size.height * factor;
+                    n.CGContextDrawImage(context, n.rect(0, @as(f64, @floatFromInt(image.height)) - height, size.width * factor, height), reduced.image);
+                } else if (region.width == image.width and region.height == image.height and image.decoded_bytes <= 64 * 1024 * 1024) {
+                    // A complete, modest source needs no crop or copy.
+                    n.CGContextDrawImage(context, imageRect(image.native), image.native);
+                } else {
+                    try drawTiff(context, image, region, @min(view.scale_x, view.scale_y), decode.cancel);
+                }
+            }
+            return .{ .request = request, .image = try finish(context, decode.cancel) };
+        }
+        return .{ .request = request, .image = try drawImage(image.native, request, self.linear, decode.cancel) };
     }
 };
+
+/// The viewer uses scale, pan and the eight axis-aligned orientations.
+/// Source coverage uses image edges rather than pixel centers.
+const View = struct {
+    region: ?tiff.Region,
+    scale_x: f64,
+    scale_y: f64,
+    sample_view: ?sampling.View,
+
+    fn overview(self: View, image: *const Image, nearest: bool) ?Overview {
+        if (nearest) return null;
+        const candidate = image.tiff_overview orelse return null;
+        const factor: f64 = @floatFromInt(candidate.reduction.factor());
+        return if (@max(self.scale_x, self.scale_y) * factor <= 1) candidate else null;
+    }
+
+    fn integerAligned(self: View) bool {
+        const grid = self.sample_view orelse return false;
+        return grid.scale == 1 and @floor(grid.origin_x) == grid.origin_x and @floor(grid.origin_y) == grid.origin_y;
+    }
+
+    fn copyRegion(self: View, image: *const Image) ?tiff.Region {
+        const grid = self.sample_view orelse return null;
+        if (!self.integerAligned() or grid.swap_axes or grid.flip_x or grid.flip_y) return null;
+        const col = sampling.CopySpan.clipped(grid.origin_x, image.width, grid.width);
+        const row = sampling.CopySpan.clipped(grid.origin_y, image.height, grid.height);
+        if (col.count != grid.width or row.count != grid.height) return null;
+        return .{ .x = @intCast(col.source), .y = @intCast(row.source), .width = @intCast(col.count), .height = @intCast(row.count) };
+    }
+
+    fn init(request: Request, width: u32, height: u32) !View {
+        if (request.width == 0 or request.height == 0 or request.width > 16384 or request.height > 16384) return error.InvalidViewport;
+        const t = request.transform;
+        const direct = t.b == 0 and t.c == 0;
+        if ((!direct and (t.a != 0 or t.d != 0)) or !std.math.isFinite(t.tx) or !std.math.isFinite(t.ty)) return error.InvalidViewport;
+        const x = if (direct) t.a else t.b;
+        const y = if (direct) t.d else t.c;
+        const scale_x = @abs(x);
+        const scale_y = @abs(y);
+        if (scale_x == 0 or scale_y == 0 or !std.math.isFinite(scale_x) or !std.math.isFinite(scale_y)) return error.InvalidViewport;
+        const out_width: f64 = @floatFromInt(request.width);
+        const out_height: f64 = @floatFromInt(request.height);
+        const source_height: f64 = @floatFromInt(height);
+        const source_x = if (direct) t.tx else t.ty;
+        const source_y = if (direct) t.ty else t.tx;
+        const grid_x = if (direct) source_x else out_height - source_x;
+        const grid_y = if (direct) out_height - source_y - y * source_height else source_y + y * source_height;
+        const view_width = if (direct) request.width else request.height;
+        const view_height = if (direct) request.height else request.width;
+        const flip_x = if (direct) x < 0 else x > 0;
+        const flip_y = if (direct) y < 0 else y > 0;
+        const low_x, const high_x = coveredAxis(source_x, x, if (direct) out_width else out_height, width);
+        const low_y, const high_y = coveredAxis(source_y, y, if (direct) out_height else out_width, height);
+        return .{
+            .region = if (low_x < high_x and low_y < high_y) .{ .x = low_x, .y = height - high_y, .width = high_x - low_x, .height = high_y - low_y } else null,
+            .scale_x = scale_x,
+            .scale_y = scale_y,
+            .sample_view = if (scale_x == scale_y) .{
+                .width = view_width,
+                .height = view_height,
+                .scale = scale_x,
+                .origin_x = if (flip_x) @as(f64, @floatFromInt(view_width)) - grid_x else grid_x,
+                .origin_y = if (flip_y) @as(f64, @floatFromInt(view_height)) - grid_y else grid_y,
+                .swap_axes = !direct,
+                .flip_x = flip_x,
+                .flip_y = flip_y,
+            } else null,
+        };
+    }
+
+    fn coveredAxis(origin: f64, scale: f64, view_len: f64, source_len: u32) struct { u32, u32 } {
+        const len: f64 = @floatFromInt(source_len);
+        const a = -origin / scale;
+        const b = (view_len - origin) / scale;
+        const low = @min(a, b);
+        const high = @max(a, b);
+        // Box samples stay within the viewport edges. The extra source pixels
+        // cover bilinear taps and Core Graphics' small reconstruction filter.
+        const border = if (@abs(scale) >= 1) 2 else @min(len, @ceil(2 / @abs(scale)) + 2);
+        return .{
+            @intFromFloat(std.math.clamp(@floor(low) - border, 0, len)),
+            @intFromFloat(std.math.clamp(@ceil(high) + border, 0, len)),
+        };
+    }
+};
+
+/// Page decoding and sample jobs share the scheduler's CPU budget.
+pub fn workerDemand(image: *const Image, request: Request, available: usize) usize {
+    if (image.tiff_pages) |pages| return @min(available, pages.max_workers);
+    if (image.packed_color == null or image.packed_color == .profile or request.nearest or available < 2) return 0;
+    const view = View.init(request, image.width, image.height) catch return 0;
+    if (view.integerAligned()) return 0;
+    var grid = view.sample_view orelse return 0;
+    const factor = if (view.overview(image, false)) |overview| overview.reduction.factor() else 1;
+    grid.scale *= @floatFromInt(factor);
+    const lanes = sampling.workerCount((image.width + factor - 1) / factor, (image.height + factor - 1) / factor, grid, available);
+    return if (lanes > 1) lanes else 0;
+}
+
+fn checkCancellation(cancel: ?*const std.atomic.Value(bool)) error{Cancelled}!void {
+    if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+}
+
+fn imageRect(image: n.Ref) n.Rect {
+    return n.rect(0, 0, @floatFromInt(n.CGImageGetWidth(image)), @floatFromInt(n.CGImageGetHeight(image)));
+}
+
+fn viewportContext(request: Request, color: n.Ref) !n.Ref {
+    const context = n.CGBitmapContextCreate(null, request.width, request.height, 16, 0, color, 0x1101) orelse
+        n.CGBitmapContextCreate(null, request.width, request.height, 32, 0, color, 0x2101) orelse return error.OutOfMemory;
+    n.CGContextSetInterpolationQuality(context, if (request.nearest) 1 else 3);
+    n.CGContextSetShouldAntialias(context, !request.nearest);
+    n.CGContextConcatCTM(context, request.transform);
+    return context;
+}
+
+fn finish(context: n.Ref, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    try checkCancellation(cancel);
+    return n.CGBitmapContextCreateImage(context) orelse error.RenderFailed;
+}
+
+fn drawImage(image: n.Ref, request: Request, color: n.Ref, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    const context = try viewportContext(request, color);
+    defer n.CFRelease(context);
+    n.CGContextDrawImage(context, imageRect(image), image);
+    return finish(context, cancel);
+}
+
+/// A compact crop keeps native reads inside decoded blocks and bounds the
+/// working memory even when the source spans tens of thousands of pixels.
+fn cropPacked(image: *const Image, region: tiff.Region, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    const source = image.ownedPixels() orelse return error.RenderFailed;
+    const source_stride = n.CGImageGetBytesPerRow(image.native);
+    const pixel_bytes = image.bits_per_component / 2;
+    const stride = @as(usize, region.width) * pixel_bytes;
+    const pixels = try std.heap.c_allocator.alloc(u8, stride * region.height);
+    var owned = true;
+    errdefer if (owned) std.heap.c_allocator.free(pixels);
+    const first = @as(usize, region.y) * source_stride + @as(usize, region.x) * pixel_bytes;
+    for (0..region.height) |row| {
+        try checkCancellation(cancel);
+        @memcpy(pixels[row * stride ..][0..stride], source[first + row * source_stride ..][0..stride]);
+    }
+    const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
+    owned = false;
+    defer n.CFRelease(provider);
+    return n.CGImageCreate(region.width, region.height, image.bits_per_component, pixel_bytes * 8, stride, n.CGImageGetColorSpace(image.native).?, n.CGImageGetBitmapInfo(image.native), provider, null, true, 0) orelse error.RenderFailed;
+}
+
+fn drawTiff(context: n.Ref, image: *Image, region: tiff.Region, scale: f64, cancel: ?*const std.atomic.Value(bool)) !void {
+    const tile = 1024;
+    const border: u32 = @intFromFloat(@min(tile, @ceil(4 / scale)));
+    const right = region.x + region.width;
+    const bottom = region.y + region.height;
+    var y = region.y;
+    while (y < bottom) {
+        const height = @min(tile, bottom - y);
+        var x = region.x;
+        while (x < right) {
+            try checkCancellation(cancel);
+            const width = @min(tile, right - x);
+            const left = @max(region.x, x -| border);
+            const top = @max(region.y, y -| border);
+            const crop: tiff.Region = .{
+                .x = left,
+                .y = top,
+                .width = @min(right, (x + width) +| border) - left,
+                .height = @min(bottom, (y + height) +| border) - top,
+            };
+            const native = try cropPacked(image, crop, cancel);
+            defer n.CFRelease(native);
+            n.CGContextSaveGState(context);
+            // Clip only where two tiles meet. Leave the image's outer
+            // coverage to the antialiased image draw itself.
+            if (x != region.x or y != region.y or x + width != right or y + height != bottom) {
+                const pad = @as(f64, @floatFromInt(tile)) + 1;
+                const left_clip = @as(f64, @floatFromInt(x)) - if (x == region.x) pad else @as(f64, 0);
+                const right_clip = @as(f64, @floatFromInt(x + width)) + if (x + width == right) pad else @as(f64, 0);
+                const top_clip = @as(f64, @floatFromInt(y)) - if (y == region.y) pad else @as(f64, 0);
+                const bottom_clip = @as(f64, @floatFromInt(y + height)) + if (y + height == bottom) pad else @as(f64, 0);
+                n.CGContextSetShouldAntialias(context, false);
+                n.CGContextClipToRect(context, n.rect(left_clip, @as(f64, @floatFromInt(image.height)) - bottom_clip, right_clip - left_clip, bottom_clip - top_clip));
+                n.CGContextSetShouldAntialias(context, true);
+            }
+            n.CGContextDrawImage(context, n.rect(@floatFromInt(crop.x), @floatFromInt(image.height - crop.y - crop.height), @floatFromInt(crop.width), @floatFromInt(crop.height)), native);
+            n.CGContextRestoreGState(context);
+            x += width;
+        }
+        y += height;
+    }
+}
+
+/// Apply a quarter-turn or reflection before passing the pixels to ImageIO.
+pub fn copyOriented(image: n.Ref, rotation: u2, mirror: u2, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    try checkCancellation(cancel);
+    const width = n.CGImageGetWidth(image);
+    const height = n.CGImageGetHeight(image);
+    const w: f64 = @floatFromInt(width);
+    const h: f64 = @floatFromInt(height);
+    const swapped = rotation & 1 != 0;
+    const output_width = if (swapped) height else width;
+    const output_height = if (swapped) width else height;
+    var transform: n.Affine = switch (rotation) {
+        0 => .{ .a = 1, .b = 0, .c = 0, .d = 1 },
+        1 => .{ .a = 0, .b = -1, .c = 1, .d = 0, .ty = w },
+        2 => .{ .a = -1, .b = 0, .c = 0, .d = -1, .tx = w, .ty = h },
+        3 => .{ .a = 0, .b = 1, .c = -1, .d = 0, .tx = h },
+    };
+    if (mirror & 1 != 0) {
+        transform.a = -transform.a;
+        transform.c = -transform.c;
+        transform.tx = @as(f64, @floatFromInt(output_width)) - transform.tx;
+    }
+    if (mirror & 2 != 0) {
+        transform.b = -transform.b;
+        transform.d = -transform.d;
+        transform.ty = @as(f64, @floatFromInt(output_height)) - transform.ty;
+    }
+    const source = n.CGImageGetColorSpace(image) orelse return error.RenderFailed;
+    const model = n.CGColorSpaceGetModel(source);
+    const bits: usize = if (n.CGImageGetBitsPerComponent(image) > 8) 16 else 8;
+    const order: u32 = if (bits == 16) 0x1000 else 0x4000;
+    const context = if (model == 0 or model == 1)
+        n.CGBitmapContextCreate(null, output_width, output_height, bits, 0, source, order | 1)
+    else context: {
+        const color = n.CGColorSpaceCreateWithName(n.kCGColorSpaceSRGB) orelse return error.OutOfMemory;
+        defer n.CFRelease(color);
+        break :context n.CGBitmapContextCreate(null, output_width, output_height, bits, 0, color, order | 1);
+    };
+    const target = context orelse return error.OutOfMemory;
+    defer n.CFRelease(target);
+    n.CGContextSetInterpolationQuality(target, 1);
+    n.CGContextSetShouldAntialias(target, false);
+    n.CGContextConcatCTM(target, transform);
+    n.CGContextDrawImage(target, n.rect(0, 0, w, h), image);
+    return finish(target, cancel);
+}

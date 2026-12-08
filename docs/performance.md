@@ -215,6 +215,32 @@ the part of the process currently held in RAM.
 
 ## Viewport rendering
 
+### macOS
+
+The Zig sampler splits large reductions into groups of output rows. Each worker
+reads consecutive source rows. Workers use the same CPU budget as decoding.
+At 100% zoom, an integer-aligned view can copy the visible samples directly.
+See [color and presentation](presentation.md#macos).
+
+These Apple Silicon measurements use an 800 × 600 backing-pixel viewport.
+Both builds use the same decoder and TIFF overviews. Fit prepares the first
+viewport from decoded pixels. Pan prepares a new view at 100% from resident
+pixels. The times exclude file reads, decoding, and screen presentation.
+
+| Source | Core Image fit | Zig fit | Core Image pan | Zig pan |
+| --- | ---: | ---: | ---: | ---: |
+| 4096 × 4096 RGB8 TIFF | 31.6 ms | 3.1 ms | 1.84 ms | 0.20 ms |
+| 4096 × 4096 RGB16 TIFF | 31.5 ms | 3.1 ms | 1.19 ms | 0.50 ms |
+| 4096 × 3072 JPEG | 36.6 ms | 3.0 ms | 0.94 ms | 0.26 ms |
+| Sony ARW | 51.1 ms | 4.6 ms | 2.79 ms | 0.50 ms |
+| 55,320 × 57,844 RGB8 TIFF | 102.9 ms | 8.3 ms | 5.10 ms | 0.30 ms |
+
+The table gives the lowest times from 12 interleaved runs per build and image.
+The largest TIFF had four runs per build. In fully opaque fit pixels, the mean
+absolute difference was at most 1.03 steps per 8-bit color channel.
+
+### Linux
+
 Linux caches smaller versions of the source image. Each level halves width and
 height. A 4000×3000 image can therefore reuse a 2000×1500 or 1000×750 level.
 Nearby zoom levels use these pixels instead of reducing the full image again.

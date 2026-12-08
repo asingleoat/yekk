@@ -125,8 +125,7 @@ pub fn loadWithLimits(path: []const u8, max_pixel: u32, allocator: std.mem.Alloc
         // Retain native colorimetry and 16-bit transparency behavior. Gray ICC
         // sources also keep their native gray pixel/color-space pairing.
         if (!plan.native_color and !plan.animated and !(plan.profile != null and plan.profile.?.gray) and !(plan.header.depth == 16 and !plan.opaqueSource())) {
-            // Match ImageIO's opaque RGB8 layout. Core Image filters RGBX and
-            // XRGB edges differently; write XRGB directly instead of swizzling.
+            // Match ImageIO's opaque RGB8 layout without an extra swizzle.
             const decoded = try plan.decode(allocator, .{ .order = if (plan.header.depth != 16 and plan.opaqueSource()) .argb else .rgba, .prefix_bytes = @sizeOf(Image), .row_alignment = 64, .raw_retirement = limits.raw_retirement, .cancel = limits.cancel });
             const space = pixelSpace(decoded, false) catch |err| {
                 decoded.deinit();

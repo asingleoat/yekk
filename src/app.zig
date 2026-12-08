@@ -76,7 +76,6 @@ const Releaser = struct {
     busy: bool = false,
     count: usize = 0,
     items: [32]Retirement = undefined,
-    clear_context: bool = false,
 };
 const Stamp = @import("source").Stamp;
 const Watch = struct {
@@ -194,7 +193,6 @@ const State = struct {
     release_head: usize = 0,
     release_count: usize = 0,
     releaser: Releaser = .{},
-    clear_context_requested: bool = false,
     pressure: cache.Pressure = .normal,
     memory_retry: ?struct { id: usize, version: u64 } = null,
     memory_retry_id: ?usize = null,
@@ -518,7 +516,7 @@ fn releasePump() void {
     if (s.closing or s.displayed == null) if (s.presented_surface) |surface| {
         if (enqueueRetirement(.{ .surface = surface })) s.presented_surface = null;
     };
-    if (s.releaser.busy or (s.release_count == 0 and !s.clear_context_requested)) return;
+    if (s.releaser.busy or s.release_count == 0) return;
     s.releaser.count = @min(s.releaser.items.len, s.release_count);
     for (s.releaser.items[0..s.releaser.count]) |*item| {
         item.* = s.release_queue[s.release_head];
@@ -526,8 +524,6 @@ fn releasePump() void {
         s.release_count -= 1;
     }
     s.releaser.busy = true;
-    s.releaser.clear_context = s.clear_context_requested or s.pressure != .normal;
-    s.clear_context_requested = false;
     n.dispatch_async_f(n.dispatch_get_global_queue(0x11, 0), s, releaseWorker);
 }
 fn releaseWorker(context: ?*anyopaque) callconv(.c) void {
@@ -535,7 +531,6 @@ fn releaseWorker(context: ?*anyopaque) callconv(.c) void {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
     for (s.releaser.items[0..s.releaser.count]) |item| item.destroy();
-    if (s.releaser.clear_context) root.renderer.clearCaches();
     n.dispatch_async_f(n.dispatch_get_main_queue(), s, released);
 }
 fn released(context: ?*anyopaque) callconv(.c) void {
@@ -598,7 +593,22 @@ fn prepared(id: usize, image: *Image, view: core.View) Prepared {
     const b = sin * my * sx;
     const c0 = -sin * mx * sy;
     const d = cos * my * sy;
-    return .{ .source = image, .id = id, .version = s.cached[id].image_version, .view = view, .purpose = view.surfacePurpose(), .pixels = .{ .width = @intFromFloat(@max(1, @min(16384, @round(vp.width)))), .height = @intFromFloat(@max(1, @min(16384, @round(vp.height)))), .nearest = s.nearest, .transform = .{ .a = a, .b = b, .c = c0, .d = d, .tx = center.x - (a * @as(f64, @floatFromInt(image.width)) + c0 * @as(f64, @floatFromInt(image.height))) / 2, .ty = center.y - (b * @as(f64, @floatFromInt(image.width)) + d * @as(f64, @floatFromInt(image.height))) / 2 } } };
+    const tx = center.x - (a * @as(f64, @floatFromInt(image.width)) + c0 * @as(f64, @floatFromInt(image.height))) / 2;
+    const ty = center.y - (b * @as(f64, @floatFromInt(image.width)) + d * @as(f64, @floatFromInt(image.height))) / 2;
+    const actual_size = sx == 1 and sy == 1;
+    return .{
+        .source = image,
+        .id = id,
+        .version = s.cached[id].image_version,
+        .view = view,
+        .purpose = view.surfacePurpose(),
+        .pixels = .{
+            .width = @intFromFloat(@max(1, @min(16384, @round(vp.width)))),
+            .height = @intFromFloat(@max(1, @min(16384, @round(vp.height)))),
+            .nearest = s.nearest,
+            .transform = .{ .a = a, .b = b, .c = c0, .d = d, .tx = if (actual_size) @round(tx) else tx, .ty = if (actual_size) @round(ty) else ty },
+        },
+    };
 }
 fn previewTransform(next: Prepared) void {
     const old = s.render_presented orelse return;
@@ -663,10 +673,8 @@ fn rendering(image: *Image) bool {
 }
 fn startRender(wanted: Prepared, intent: RenderIntent) bool {
     if (rendering(wanted.source) or control.active_renders >= 2 or s.release_count >= s.release_queue.len - retirement_headroom) return false;
-    const workers = if (wanted.source.tiff_pages) |pages| @min(
-        pages.max_workers,
-        @min(control.decode_worker_budget - control.active_decode_workers, if (intent == .prefetch) @max(1, control.decode_worker_budget / 2) else control.decode_worker_budget),
-    ) else 0;
+    const available = @min(control.decode_worker_budget - control.active_decode_workers, if (intent == .prefetch) @max(1, control.decode_worker_budget / 2) else control.decode_worker_budget);
+    const workers = presentation.workerDemand(wanted.source, wanted.pixels, available);
     if (wanted.source.tiff_pages != null and workers == 0) return false;
     for (&s.render_jobs) |*job| if (job.work == null) {
         _ = wanted.source.retain();
@@ -824,7 +832,7 @@ fn applyPrepared(wanted: Prepared, revision: u64, surface: n.Ref) bool {
     const previous_surface = s.presented_surface;
     if (previous_surface != surface) s.presented_surface = n.CFRetain(surface);
     const started = n.now();
-    s.layer.msgSend(void, "setContents:", .{wanted.source.displayContents(surface)});
+    s.layer.msgSend(void, "setContents:", .{surface});
     s.layer.msgSend(void, "setContentsScale:", .{backing});
     s.layer.msgSend(void, "setAffineTransform:", .{n.Affine{ .a = 1, .b = 0, .c = 0, .d = 1 }});
     s.benchmark_viewport = .{ .width = @floatFromInt(wanted.pixels.width), .height = @floatFromInt(wanted.pixels.height) };
@@ -1189,18 +1197,22 @@ fn beginMemoryRecovery(id: usize) void {
     s.memory_retry = .{ .id = id, .version = r.version };
     if (control.memory_recovering) return;
     control.memory_recovering = true;
-    // A failed allocation is real pressure even if the OS has not signalled it.
-    // Reclaim inactive history across windows in existing bounded worker batches.
-    for (&root.sessions, control.active) |*session, active| if (active) {
-        session.clear_context_requested = true;
-        session.aggressive_paused = session.selection_revision;
-        session.prefetch_generation +%= 1;
+    // Recovery can start after the normal pressure pass in pump(). Queue
+    // retirement in each window before finishMemoryRecovery can retry.
+    const previous = s;
+    defer s = previous;
+    for (&root.sessions, control.active) |*session, active| if (active and !session.closing) {
+        s = session;
+        s.aggressive_paused = s.selection_revision;
+        s.prefetch_generation +%= 1;
+        trimPressure();
+        releasePump();
     };
 }
 fn finishMemoryRecovery() void {
     if (!control.memory_recovering or control.active_decodes != 0 or control.active_renders != 0) return;
     for (&root.sessions, control.active) |*session, active| if (active) {
-        if (session.release_count != 0 or session.releaser.busy or session.clear_context_requested) return;
+        if (session.release_count != 0 or session.releaser.busy) return;
     };
     control.memory_recovering = false;
     for (&root.sessions, control.active) |*session, active| if (active) {
@@ -1235,7 +1247,6 @@ fn setPressure(pressure: cache.Pressure) void {
     };
     s.pressure = pressure;
     if (pressure != .normal) s.aggressive_paused = s.selection_revision;
-    if (pressure != .normal) s.clear_context_requested = true;
     pump();
 }
 fn pressureCancelled(context: ?*anyopaque) callconv(.c) void {
@@ -1857,13 +1868,7 @@ fn writeTransformed(job: *const Aux, path: [:0]const u8, format: image_output.Fo
     defer source_image.destroy();
     if (job.stamp) |stamp| if (!std.meta.eql(@as(?Stamp, stamp), Stamp.read(job.path))) return error.SourceChanged;
     if (job.rotation == 0 and job.mirror == 0) return writeImage(source_image.native, path, format);
-    const input_image = cls("CIImage").msgSend(O, "alloc", .{}).msgSend(O, "initWithCGImage:", .{source_image.native});
-    defer input_image.release();
-    var image = input_image.msgSend(O, "imageByApplyingOrientation:", .{([_]c_int{ 1, 6, 3, 8 })[job.rotation]});
-    if (job.mirror & 1 != 0) image = image.msgSend(O, "imageByApplyingOrientation:", .{@as(c_int, 2)});
-    if (job.mirror & 2 != 0) image = image.msgSend(O, "imageByApplyingOrientation:", .{@as(c_int, 4)});
-    const ci_context = cls("CIContext").msgSend(O, "contextWithOptions:", .{nil});
-    const transformed = ci_context.msgSend(?n.Ref, "createCGImage:fromRect:", .{ image, image.msgSend(n.Rect, "extent", .{}) }) orelse return error.RenderFailed;
+    const transformed = try presentation.copyOriented(source_image.native, job.rotation, job.mirror, &s.cancel);
     defer n.CFRelease(transformed);
     try writeImage(transformed, path, format);
 }
@@ -3614,8 +3619,11 @@ pub fn run(argc: c_int, argv: [*][*:0]const u8) c_int {
     root = @ptrCast(@alignCast(allocation));
     control = &root.control;
     control.* = .{};
-    root.renderer = .{ .viewport_sampler = presentation.samplerRequested() };
     defer if (memory.debug_enabled) memory.allocator().destroy(root) else memory.allocator().rawFree(@as([*]u8, @ptrCast(root))[0..@sizeOf(Root)], .of(Root), @returnAddress());
+    root.renderer = presentation.Renderer.init() catch {
+        n.output(2, "yekk: cannot allocate renderer color space\n");
+        return 1;
+    };
     defer root.renderer.deinit();
     defer contact_sheet.removeTemporarySheets();
     s = &root.sessions[0];

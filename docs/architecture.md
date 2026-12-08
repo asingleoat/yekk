@@ -36,7 +36,7 @@ changes to external state. Platform adapters then read files, update windows or 
 | `raw_pixels.zig` | Shared LibRaw adapter for camera sensor data |
 | `pixel_storage.zig` | Owned pixel slabs and temporary-buffer reclamation |
 
-macOS uses AppKit, dispatch, ImageIO, Core Image and Core Graphics.
+macOS uses AppKit, dispatch, ImageIO, Core Animation and Core Graphics.
 Linux uses SDL, libvips, LittleCMS and GIO. These APIs differ; shared application
 policies do not depend on them.
 

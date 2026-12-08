@@ -17,26 +17,34 @@ pub const RenderRequest = struct {
 pub const SurfacePurpose = @import("core.zig").SurfacePurpose;
 pub const Surface = struct {
     request: RenderRequest,
-    storage: union(enum) {
-        bitmap: n.Ref,
-        // The CGImage provider owns the shared storage. `display` is borrowed
-        // from it; CALayer retains that IOSurface independently when published.
-        shared: struct { image: n.Ref, display: n.Ref },
-    },
+    image: n.Ref,
     pub fn native(self: Surface) n.Ref {
-        return switch (self.storage) {
-            .bitmap => |value| value,
-            .shared => |value| value.image,
-        };
-    }
-    pub fn contents(self: Surface) n.Ref {
-        return switch (self.storage) {
-            .bitmap => |value| value,
-            .shared => |value| value.display,
-        };
+        return self.image;
     }
     pub fn bytes(self: Surface) usize {
         return n.CGImageGetBytesPerRow(self.native()) * n.CGImageGetHeight(self.native());
+    }
+};
+pub const TiffOverview = struct {
+    image: n.Ref,
+    reduction: @import("tiff_pixels").Reduction,
+    pixels: []const u8,
+    source_profile: bool,
+};
+pub const PackedColor = enum {
+    srgb,
+    display_p3,
+    profile,
+
+    pub fn classify(space: n.Ref, tagged: bool) PackedColor {
+        if (!tagged) return .srgb;
+        const name = n.CGColorSpaceCopyName(space) orelse return .profile;
+        defer n.CFRelease(name);
+        const result: PackedColor = if (n.CFEqual(name, n.kCGColorSpaceSRGB)) .srgb else if (n.CFEqual(name, n.kCGColorSpaceDisplayP3)) .display_p3 else return .profile;
+        // The transfer tables are valid only for these exact color spaces.
+        const canonical = n.CGColorSpaceCreateWithName(name) orelse return .profile;
+        defer n.CFRelease(canonical);
+        return if (n.CFEqual(space, canonical)) result else .profile;
     }
 };
 pub const Image = struct {
@@ -55,11 +63,8 @@ pub const Image = struct {
     raw_retirement: bool = false,
     scratch_reclaimable_bytes: usize = 0,
     tiff_pages: ?*@import("tiff_pixels").Pages = null,
-    tiff_srgb: bool = false,
-    tiff_overview: ?struct { image: n.Ref, reduction: @import("tiff_pixels").Reduction, pixels: []const u8 } = null,
-    // A single worker at a time owns ci_source. In the application, only the
-    // main queue reads/writes the completed surface cache; jobs own their outputs.
-    ci_source: ?n.Ref = null,
+    packed_color: ?PackedColor = null,
+    tiff_overview: ?TiffOverview = null,
     // Protect automatic fitted views through manual zooms at every density.
     // Request and native ownership are present or absent together.
     interaction: ?Surface = null,
@@ -102,12 +107,6 @@ pub const Image = struct {
     pub fn usedSurface(self: *Image) void {
         self.cache_epoch +%= 1;
     }
-    pub fn displayContents(self: *const Image, image: n.Ref) n.Ref {
-        for ([_]?Surface{ self.interaction, self.overview }) |cached| {
-            if (cached) |surface| if (surface.native() == image) return surface.contents();
-        }
-        return image;
-    }
     pub fn presentationBytes(self: *const Image) usize {
         return (if (self.interaction) |surface| surface.bytes() else 0) + (if (self.overview) |surface| surface.bytes() else 0);
     }
@@ -126,7 +125,6 @@ pub const Image = struct {
         const native = self.native;
         if (self.interaction) |surface| n.CFRelease(surface.native());
         if (self.overview) |surface| n.CFRelease(surface.native());
-        if (self.ci_source) |source| n.CFRelease(source);
         if (self.tiff_overview) |reduced| n.CFRelease(reduced.image);
         n.CFRelease(native);
         // A provider-backed image can outlive the application's wrapper refs

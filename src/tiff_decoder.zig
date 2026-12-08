@@ -54,10 +54,9 @@ fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Alloca
     }
     return image;
 }
-extern "c" var kCGColorSpaceExtendedLinearSRGB: n.Ref;
 
 fn wrapOverview(overview: shared.Overview, source: n.Ref, source_space: n.Ref) ?n.Ref {
-    const color = if (overview.source_profile) n.CFRetain(source_space) else n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) orelse return null;
+    const color = if (overview.source_profile) n.CFRetain(source_space) else n.CGColorSpaceCreateWithName(n.kCGColorSpaceExtendedLinearSRGB) orelse return null;
     defer n.CFRelease(color);
     const owner = n.CFRetain(source);
     const provider = n.CGDataProviderCreateWithData(@constCast(owner), overview.pixels.ptr, overview.pixels.len, releaseSource) orelse {
@@ -95,7 +94,7 @@ fn wrap(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bo
     const image: *model.Image = @ptrCast(decoded.slab.ptr);
     image.* = .{ .allocator = decoded.allocator, .native = undefined, .source_width = decoded.width, .source_height = decoded.height, .width = decoded.width, .height = decoded.height, .decoded_bytes = decoded.pixels.len, .pixel_offset = @intFromPtr(decoded.pixels.ptr) - @intFromPtr(decoded.slab.ptr), .bits_per_component = decoded.bits_per_component, .backend = backend, .raw_retirement = decoded.raw_retirement, .slab = decoded.slab };
     image.tiff_pages = pages;
-    image.tiff_srgb = backend == .libtiff and decoded.profile.len == 0;
+    if (!gray and !alpha) image.packed_color = model.PackedColor.classify(space, decoded.profile.len != 0);
     if (pages == null) image.scratch_reclaimable_bytes = decoded.reclaimScratch();
     const provider = n.CGDataProviderCreateWithData(image, decoded.pixels.ptr, decoded.pixels.len, model.Image.releasePixels) orelse return error.OutOfMemory;
     provider_owns = true;
@@ -113,7 +112,7 @@ fn wrap(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bo
     const bitmap = byte_order | alpha_info;
     image.native = n.CGImageCreate(decoded.width, decoded.height, decoded.bits_per_component, @as(usize, decoded.bits_per_component) * channels, decoded.row_bytes, space, bitmap, provider, null, true, 0) orelse return error.DecodeFailed;
     if (decoded.overview) |overview| {
-        if (wrapOverview(overview, image.native, space)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction, .pixels = overview.pixels };
+        if (wrapOverview(overview, image.native, space)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction, .pixels = overview.pixels, .source_profile = overview.source_profile };
     }
     return image;
 }

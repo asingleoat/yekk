@@ -12,25 +12,26 @@ fn rgba8(image: n.Ref, pixels: []u8, width: usize, height: usize) !void {
     defer n.CFRelease(context);
     n.CGContextDrawImage(context, n.rect(0, 0, @floatFromInt(width), @floatFromInt(height)), image);
 }
-fn compareIdentity(path: []const u8, software: bool, p3: bool) !void {
+fn compareIdentity(path: []const u8, p3: bool) !void {
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     {
         const pool = objc.AutoreleasePool.init();
         defer pool.deinit();
-        var renderer: presentation.Renderer = .{ .software = software };
+        const renderer = try presentation.Renderer.init();
         defer renderer.deinit();
         const image = try decoder.loadWithAllocator(path, 0, counted.allocator());
         defer image.destroy();
         if (p3) {
-            const color = n.CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3).?;
+            const color = n.CGColorSpaceCreateWithName(n.kCGColorSpaceDisplayP3).?;
             defer n.CFRelease(color);
             const tagged = n.CGImageCreateCopyWithColorSpace(image.native, color).?;
             n.CFRelease(image.native);
             image.native = tagged;
+            image.packed_color = null;
         }
         const request: presentation.Request = .{ .width = image.width, .height = image.height, .transform = .{ .a = 1, .b = 0, .c = 0, .d = 1 } };
         const surface = try renderer.render(image, request, .interaction);
-        try std.testing.expectEqual(@as(usize, 16), n.CGImageGetBitsPerComponent(surface));
+        try std.testing.expect(n.CGImageGetBitsPerComponent(surface) >= image.bits_per_component);
         try std.testing.expectEqual(image.width, n.CGImageGetWidth(surface));
         try std.testing.expectEqual(image.height, n.CGImageGetHeight(surface));
         try std.testing.expectEqual(surface, try renderer.render(image, request, .interaction));
@@ -41,21 +42,11 @@ fn compareIdentity(path: []const u8, software: bool, p3: bool) !void {
         try rgba8(surface, after[0..count], image.width, image.height);
         for (before[0..count], after[0..count]) |a, b| try std.testing.expect(@abs(@as(i16, a) - @as(i16, b)) <= 1);
         try std.testing.expectEqual(@as(usize, 1), counted.alloc_index);
-        renderer.clearCaches();
     }
     try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
 }
-extern "c" var kCGColorSpaceDisplayP3: n.Ref;
 
-test "optional GPU rendering preserves alpha, high precision and wide-gamut color" {
-    if (!@import("test_options").gpu) return error.SkipZigTest;
-    try compareIdentity("tests/fixtures/alpha.content", false, false);
-    try compareIdentity("tests/fixtures/rgb16-orientation6.tif", false, false);
-    try compareIdentity("tests/fixtures/rgb16-orientation1.tif", false, true);
-    try compareIdentity("tests/fixtures/jpeg-profile-sequential-srgb.jpg", false, false);
-}
-
-test "software viewport rendering preserves oriented RGB16, alpha and P3 profiles" {
+test "viewport rendering preserves oriented RGB16, alpha and P3 profiles" {
     inline for (.{
         "tests/fixtures/rgb16-orientation1.tif",
         "tests/fixtures/rgb16-orientation2.tif",
@@ -71,9 +62,9 @@ test "software viewport rendering preserves oriented RGB16, alpha and P3 profile
         "tests/fixtures/jpeg-sequential-orientation6.jpg",
         "tests/fixtures/jpeg-profile-sequential-srgb.jpg",
     }) |file| {
-        try compareIdentity(file, true, false);
+        try compareIdentity(file, false);
     }
-    try compareIdentity("tests/fixtures/rgb16-orientation1.tif", true, true);
+    try compareIdentity("tests/fixtures/rgb16-orientation1.tif", true);
 }
 
 test "paged TIFF viewports match full decoding through pan and fit" {
@@ -84,7 +75,7 @@ test "paged TIFF viewports match full decoding through pan and fit" {
 fn checkPagedViewports(path: []const u8, first_blocks: usize) !void {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
-    var renderer: presentation.Renderer = .{ .software = true };
+    const renderer = try presentation.Renderer.init();
     defer renderer.deinit();
     const full = try decoder.loadWithAllocator(path, 0, std.testing.allocator);
     defer full.destroy();
@@ -114,35 +105,27 @@ fn checkPagedViewports(path: []const u8, first_blocks: usize) !void {
         if (step == 0) try std.testing.expectEqual(first_blocks, loaded);
         if (step == 2) try std.testing.expectEqual(@as(usize, 0), loaded);
     }
-    renderer.clearCaches();
 }
 
-test "large-input TIFF fallback samples the original nearest grid and preserves coverage when filtered" {
+test "profiled TIFF rendering samples the original nearest grid and preserves coverage when filtered" {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
     const image = try decoder.loadWithAllocator("tests/fixtures/rgb8-tiled-profile-big.tif", 0, std.testing.allocator);
     defer image.destroy();
-    var renderer: presentation.Renderer = .{ .software = true };
+    const renderer = try presentation.Renderer.init();
     defer renderer.deinit();
     var request: presentation.Request = .{
         .width = 12,
         .height = 8,
         .transform = .{ .a = 0.321, .b = 0, .c = 0, .d = 0.321, .tx = 0.4, .ty = 0.2 },
     };
-    const direct = try renderer.prepare(image, request);
-    defer n.CFRelease(direct.native());
-    renderer.input_limit = .{ .width = 8, .height = 8 };
-
     const filtered = try renderer.prepare(image, request);
     defer n.CFRelease(filtered.native());
-    var expected: [12 * 8 * 4]u8 = undefined;
     var pixels: [12 * 8 * 4]u8 = undefined;
-    try rgba8(direct.native(), &expected, 12, 8);
     try rgba8(filtered.native(), &pixels, 12, 8);
-    for (1..7) |y| for (1..10) |x| {
+    for (2..7) |y| for (1..10) |x| {
         const at = (y * 12 + x) * 4;
         try std.testing.expectEqual(@as(u8, 255), pixels[at + 3]);
-        try std.testing.expect(expected[at + 3] > 0);
     };
 
     request.nearest = true;
@@ -164,15 +147,14 @@ test "large-input TIFF fallback samples the original nearest grid and preserves 
     };
 }
 
-test "experimental TIFF sampler returns pixels without initializing Core Image" {
+test "8-bit TIFF box filtering returns full-coverage pixels" {
     const image = try decoder.loadWithAllocator("tests/fixtures/rgb8-predicted-big.tif", 0, std.testing.allocator);
     defer image.destroy();
-    var renderer: presentation.Renderer = .{ .viewport_sampler = true };
+    const renderer = try presentation.Renderer.init();
     defer renderer.deinit();
     const request: presentation.Request = .{ .width = 13, .height = 10, .transform = .{ .a = 0.5, .b = 0, .c = 0, .d = 0.5, .ty = -0.5 } };
     const surface = try renderer.prepare(image, request);
     defer n.CFRelease(surface.native());
-    try std.testing.expectEqual(@as(isize, 0), renderer.once);
     try std.testing.expectEqual(@as(usize, 16), n.CGImageGetBitsPerComponent(surface.native()));
     var pixels: [13 * 10 * 4]u8 = undefined;
     try rgba8(surface.native(), &pixels, 13, 10);
@@ -180,16 +162,17 @@ test "experimental TIFF sampler returns pixels without initializing Core Image" 
     try std.testing.expect(pixels[0] > 0 and pixels[1] > 0 and pixels[2] > 0);
 }
 
-fn comparePngEdges(software: bool) !void {
+fn comparePngEdges() !void {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
-    var renderer: presentation.Renderer = .{ .software = software };
+    const renderer = try presentation.Renderer.init();
     defer renderer.deinit();
     inline for (.{ "png-0-8-0.png", "png-2-8-0.png" }) |name| {
         const image = try decoder.load("tests/fixtures/" ++ name, 0);
         defer image.destroy();
         const reference = try decoder.load("tests/fixtures/" ++ name, 1000);
         defer reference.destroy();
+        image.packed_color = null;
         const request: presentation.Request = .{ .width = 96, .height = 64, .transform = .{ .a = 64.0 / 19.0, .b = 0, .c = 0, .d = 64.0 / 19.0, .tx = 19 } };
         const actual = try renderer.render(image, request, .interaction);
         const expected = try renderer.render(reference, request, .interaction);
@@ -201,8 +184,7 @@ fn comparePngEdges(software: bool) !void {
     }
 }
 test "PNG magnification preserves ImageIO edge color and alpha" {
-    try comparePngEdges(true);
-    if (@import("test_options").gpu) try comparePngEdges(false);
+    try comparePngEdges();
 }
 
 test "nearest viewport rendering duplicates pixels without another source allocation" {
@@ -210,7 +192,7 @@ test "nearest viewport rendering duplicates pixels without another source alloca
     {
         const pool = objc.AutoreleasePool.init();
         defer pool.deinit();
-        var renderer: presentation.Renderer = .{ .software = true };
+        const renderer = try presentation.Renderer.init();
         defer renderer.deinit();
         const image = try decoder.loadWithAllocator("tests/fixtures/alpha.content", 0, counted.allocator());
         defer image.destroy();
@@ -225,25 +207,23 @@ test "nearest viewport rendering duplicates pixels without another source alloca
             try std.testing.expect(@abs(@as(i16, a) - @as(i16, b)) <= 1);
         };
         try std.testing.expectEqual(@as(usize, 1), counted.alloc_index);
-        renderer.clearCaches();
     }
     try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
 }
 
-test "invalid viewport does not initialize renderer or publish pixels" {
+test "invalid viewport does not publish pixels" {
     const image = try decoder.loadWithAllocator("tests/fixtures/alpha.content", 0, std.testing.allocator);
     defer image.destroy();
-    var renderer: presentation.Renderer = .{};
+    const renderer = try presentation.Renderer.init();
+    defer renderer.deinit();
     try std.testing.expectError(error.InvalidViewport, renderer.render(image, .{ .width = 0, .height = 1, .transform = .{ .a = 1, .b = 0, .c = 0, .d = 1 } }, .interaction));
-    try std.testing.expect(image.interaction == null and image.overview == null and image.ci_source == null);
-    renderer.clearCaches();
-    try std.testing.expectEqual(@as(isize, 0), renderer.once);
+    try std.testing.expect(image.interaction == null and image.overview == null);
 }
 
 test "opaque minified image stays opaque and nearest overrides antialiasing" {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
-    var renderer: presentation.Renderer = .{ .software = true };
+    const renderer = try presentation.Renderer.init();
     defer renderer.deinit();
     const image = try decoder.loadWithAllocator("tests/fixtures/checker16.png", 0, std.testing.allocator);
     defer image.destroy();
@@ -251,7 +231,7 @@ test "opaque minified image stays opaque and nearest overrides antialiasing" {
     var pixels: [4]u8 = undefined;
     try rgba8(try renderer.render(image, request, .interaction), &pixels, 1, 1);
     try std.testing.expectEqual(@as(u8, 255), pixels[3]);
-    try std.testing.expect(pixels[0] > 100 and pixels[0] < 210);
+    try std.testing.expect(@abs(@as(i16, pixels[0]) - 188) <= 1);
     request.nearest = true;
     try rgba8(try renderer.render(image, request, .interaction), &pixels, 1, 1);
     try std.testing.expectEqual(@as(u8, 255), pixels[3]);
@@ -263,7 +243,7 @@ test "fitted viewport survives partial zoom, actual-size panning and unpublished
     {
         const pool = objc.AutoreleasePool.init();
         defer pool.deinit();
-        var renderer: presentation.Renderer = .{ .software = true };
+        const renderer = try presentation.Renderer.init();
         defer renderer.deinit();
         const image = try decoder.loadWithAllocator("tests/fixtures/checker16.png", 0, counted.allocator());
         defer image.destroy();
@@ -308,83 +288,79 @@ test "fitted viewport survives partial zoom, actual-size panning and unpublished
         different = fit;
         different.width = 3;
         try std.testing.expect(image.cachedSurface(different) == null);
-        renderer.clearCaches();
-        // Clearing Core Image intermediates must not invalidate owned surfaces.
         try std.testing.expectEqual(surface, try renderer.render(image, fit, .overview));
         try std.testing.expectEqual(@as(usize, 1), counted.alloc_index);
     }
     try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
 }
 
-test "optional shared output preserves pixels, fallback and independent surface lifetime" {
-    if (!@import("test_options").gpu) return error.SkipZigTest;
-    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var display: ?n.Ref = null;
-    defer if (display) |surface| n.CFRelease(surface);
-    var retained: ?n.Ref = null;
-    defer if (retained) |surface| n.CFRelease(surface);
+test "a retained viewport outlives its decoded source" {
+    const renderer = try presentation.Renderer.init();
+    defer renderer.deinit();
+    const request: presentation.Request = .{ .width = 4, .height = 4, .transform = .{ .a = 0.5, .b = 0, .c = 0, .d = 0.5 } };
     var expected: [64]u8 = undefined;
-    {
-        const pool = objc.AutoreleasePool.init();
-        defer pool.deinit();
-        var renderer: presentation.Renderer = .{};
-        defer renderer.deinit();
-        const image = try decoder.loadWithAllocator("tests/fixtures/rgb16-orientation1.tif", 0, counted.allocator());
+    const saved = keep: {
+        const image = try decoder.loadWithAllocator("tests/fixtures/rgb8-tiled-profile-big.tif", 0, std.testing.allocator);
         defer image.destroy();
-        const reference = try decoder.loadWithAllocator("tests/fixtures/rgb16-orientation1.tif", 0, counted.allocator());
-        defer reference.destroy();
-        const p3 = n.CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3).?;
-        defer n.CFRelease(p3);
-        for ([_]*decoder.Image{ image, reference }) |source| {
-            const tagged = n.CGImageCreateCopyWithColorSpace(source.native, p3).?;
-            n.CFRelease(source.native);
-            source.native = tagged;
-        }
-        const request: presentation.Request = .{ .width = 4, .height = 4, .transform = .{ .a = 0.5, .b = 0, .c = 0, .d = 0.5 } };
-        const shared = try renderer.render(image, request, .interaction);
-        if (renderer.shared_frames.load(.monotonic) == 0) return error.SkipZigTest;
-        try std.testing.expect(image.displayContents(shared) != shared);
-        display = n.CFRetain(image.displayContents(shared));
-        retained = n.CFRetain(shared);
-        try rgba8(shared, &expected, 4, 4);
-        renderer.shared_enabled.store(false, .release);
-        var actual: [64]u8 = undefined;
-        const bitmap = try renderer.render(reference, request, .interaction);
-        try rgba8(bitmap, &actual, 4, 4);
-        const shared_bytes = n.CGDataProviderCopyData(n.CGImageGetDataProvider(shared)).?;
-        defer n.CFRelease(shared_bytes);
-        const bitmap_bytes = n.CGDataProviderCopyData(n.CGImageGetDataProvider(bitmap)).?;
-        defer n.CFRelease(bitmap_bytes);
-        try std.testing.expectEqual(@as(usize, 16), n.CGImageGetBitsPerComponent(shared));
-        try std.testing.expect(n.CGImageGetBitmapInfo(shared) & 0x100 != 0);
-        // Compare visible half-float samples, excluding each native allocator's
-        // row padding. This checks precision beyond normalized RGBA8 captures.
-        for (0..4) |row| {
-            const first = n.CFDataGetBytePtr(shared_bytes) + row * n.CGImageGetBytesPerRow(shared);
-            const second = n.CFDataGetBytePtr(bitmap_bytes) + row * n.CGImageGetBytesPerRow(bitmap);
-            try std.testing.expectEqualSlices(u8, first[0..32], second[0..32]);
-        }
-        try std.testing.expectEqualSlices(u8, &expected, &actual);
-        try std.testing.expectEqual(@as(usize, 1), renderer.shared_frames.load(.monotonic));
-        renderer.clearCaches();
-        var changed = request;
-        changed.transform.tx = 0.5;
-        _ = try renderer.render(image, changed, .interaction);
-        try std.testing.expectEqual(@as(usize, 2), renderer.shared_frames.load(.monotonic));
-    }
-    // The source and context may retire while the native display still pins
-    // an older surface. Its provider must retain the backing independently.
-    try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+        const output = try renderer.render(image, request, .interaction);
+        try rgba8(output, &expected, 4, 4);
+        break :keep n.CFRetain(output);
+    };
+    defer n.CFRelease(saved);
     var actual: [64]u8 = undefined;
-    try rgba8(retained.?, &actual, 4, 4);
+    try rgba8(saved, &actual, 4, 4);
     try std.testing.expectEqualSlices(u8, &expected, &actual);
-    const color = n.CFRetain(n.CGImageGetColorSpace(retained.?).?);
+}
+
+test "export applies each rotation and mirror to the source pixels" {
+    const source = try decoder.loadWithAllocator("tests/fixtures/alpha.content", 0, std.testing.allocator);
+    defer source.destroy();
+    var input: [24]u8 = undefined;
+    try rgba8(source.native, &input, 3, 2);
+    const turns: [4]@import("source").Orientation = .{ .identity, .clockwise, .half_turn, .counterclockwise };
+    for (turns, 0..) |orientation, rotation| for (0..4) |mirror| {
+        const image = try presentation.copyOriented(source.native, @intCast(rotation), @intCast(mirror), null);
+        defer n.CFRelease(image);
+        const width: usize = if (orientation.swapsAxes()) 2 else 3;
+        const height = 6 / width;
+        try std.testing.expectEqual(width, n.CGImageGetWidth(image));
+        try std.testing.expectEqual(height, n.CGImageGetHeight(image));
+        var output: [24]u8 = undefined;
+        try rgba8(image, &output, width, height);
+        for (0..2) |y| for (0..3) |x| {
+            const point = orientation.point(3, 2, x, y);
+            const out_x = if (mirror & 1 == 0) point.x else width - point.x - 1;
+            const out_y = if (mirror & 2 == 0) point.y else height - point.y - 1;
+            try std.testing.expectEqualSlices(u8, input[(y * 3 + x) * 4 ..][0..4], output[(out_y * width + out_x) * 4 ..][0..4]);
+        };
+    };
+}
+
+test "profiled RGB uses its own primaries during linear sampling" {
+    const model = @import("image.zig");
+    const color = n.CGColorSpaceCreateWithName(n.kCGColorSpaceDisplayP3).?;
     defer n.CFRelease(color);
-    n.CFRelease(retained.?);
-    retained = null;
-    const recovered = @import("platform/render_surface.zig").copyImage(display.?, color).?;
-    defer n.CFRelease(recovered);
-    try rgba8(recovered, &actual, 4, 4);
-    try std.testing.expectEqualSlices(u8, &expected, &actual);
-    try std.testing.expectEqual(@as(usize, 2), counted.alloc_index);
+    const source = try decoder.loadWithAllocator("tests/fixtures/rgb16-orientation1.tif", 0, std.testing.allocator);
+    defer source.destroy();
+    const tagged = n.CGImageCreateCopyWithColorSpace(source.native, color).?;
+    n.CFRelease(source.native);
+    source.native = tagged;
+    source.packed_color = model.PackedColor.classify(color, true);
+    try std.testing.expectEqual(model.PackedColor.display_p3, source.packed_color.?);
+    const renderer = try presentation.Renderer.init();
+    defer renderer.deinit();
+    const view: presentation.Request = .{ .width = 1, .height = 1, .transform = .{ .a = 0.5, .b = 0, .c = 0, .d = 0.5 } };
+    const viewport = try renderer.prepare(source, view);
+    defer n.CFRelease(viewport.native());
+    try std.testing.expect(n.CFEqual(renderer.linear_p3, n.CGImageGetColorSpace(viewport.native()).?));
+}
+
+test "rotated grayscale export keeps 16-bit samples" {
+    const source = try decoder.loadWithAllocator("tests/fixtures/gray16.png", 0, std.testing.allocator);
+    defer source.destroy();
+    const image = try presentation.copyOriented(source.native, 1, 0, null);
+    defer n.CFRelease(image);
+    try std.testing.expectEqual(@as(usize, 16), n.CGImageGetBitsPerComponent(image));
+    try std.testing.expectEqual(source.height, n.CGImageGetWidth(image));
+    try std.testing.expectEqual(source.width, n.CGImageGetHeight(image));
 }

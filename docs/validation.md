@@ -31,7 +31,7 @@ Exercise full cleanup queues, where the UI must defer release without losing own
 ## macOS
 
 ```sh
-zig build test -Doptimize=ReleaseSafe -Dtest-gpu=true
+zig build test -Doptimize=ReleaseSafe
 sh scripts/smoke.sh
 python3 scripts/feh-test.py
 python3 scripts/watch-test.py
@@ -39,7 +39,7 @@ zig build -Doptimize=ReleaseSafe -Ddebug-allocator=true --prefix zig-out-debug
 python3 scripts/stability.py --output dist/stability.json
 ```
 
-GPU fixtures check color, alpha, scaling and display-surface ownership.
+Presentation fixtures check color, alpha, scaling, export and viewport lifetime.
 Integration tests exercise the application through its input and worker paths.
 They cover navigation, windows, commands, image lists and source changes.
 Stability tests inject failures and vary prefetch availability.

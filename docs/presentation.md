@@ -27,26 +27,23 @@ See [view reuse](cache-and-pressure.md#reuse-and-prefetch).
 
 ## macOS
 
-A worker creates one shared Core Image context, the object used for rendering.
-It uses the system-selected Metal device. When available, the device's recommended
-working-set size guides Core Image's memory budget. This does not impose a
-decoded-image cache limit. Each loaded image creates its Core Image source once.
+A render worker produces a viewport-sized Core Graphics image. Core Animation
+presents the image and converts its colors for the monitor.
 
-Processing uses 32-bit floating-point values in extended linear sRGB.
-Output uses 16-bit floating-point values in an IOSurface, a shared pixel buffer.
-The worker waits for rendering to finish before making the result available.
-Core Animation displays that surface and handles final conversion for the monitor.
+For supported opaque sRGB and Display P3 pixels, the Zig sampler uses a box
+filter for reduction and bilinear interpolation for magnification. Reduction can use a
+TIFF overview, a smaller copy of the image in the same coordinate system.
+Large reductions split output rows among workers. At an integer-aligned 100%
+zoom, Yekk copies the visible samples without resampling them.
 
-A Core Graphics image provider exposes the same pixels for inspection and caching.
-It owns a reference and a read lock on the surface. Core Animation layers hold
-separate references while displaying it. Yekk releases its final provider reference
-on a worker. Source pixels also stay alive until rendering jobs finish.
+Core Graphics draws images with other pixel formats or color profiles into an
+extended linear sRGB buffer with premultiplied alpha. A large, profiled TIFF
+can use a TIFF overview. If it has no compatible overview, overlapping crops
+bound the amount of source data passed to Core Graphics per draw.
 
-If shared-surface rendering fails, the renderer returns a completed CGImage,
-Core Graphics' image object. Software rendering uses this path too.
 Each window has two preallocated job records and one replaceable pending view.
-The UI can display ready cache hits during another render.
-Workers clear intermediate caches under memory pressure.
+The UI can display ready cache hits during another render. Finished viewport
+images own their pixels independently of the decoded source.
 
 ## Linux
 
@@ -67,28 +64,3 @@ or the window system still uses it. See [rendering techniques](performance.md#vi
 
 Native calls can still incur driver or compositor delays.
 See [validation](validation.md) for color, lifetime and timing checks.
-
-## Experimental viewport sampler
-
-Set `YEKK_VIEWPORT_SAMPLER=1` to test a macOS TIFF viewport renderer that
-does not use Core Image. Nearest-neighbor sampling uses the original pixels and
-keeps the embedded ICC profile. Filtered sampling supports axis-aligned views
-of untagged 8-bit RGB TIFFs. It uses a box filter for reduction and bilinear
-interpolation for magnification, in linear light. A compatible overview can
-supply the source pixels for reduction. Unsupported views use the usual renderer.
-
-Use `YEKK_BENCH_TIFF_OVERVIEW=1` to enable fitted TIFF overviews in the macOS
-viewport benchmark. Use the same setting for both renderers when comparing them.
-
-On Apple Silicon, both renderers used the same overview for an 800 × 600
-viewport. The table gives the shortest preparation time in milliseconds.
-The benchmark excludes file decoding and screen presentation.
-
-| TIFF dimensions | Runs per renderer | Fit, Core Image | Fit, sampler | 100% pan, Core Image | 100% pan, sampler |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 4096 × 4096 | 12 | 31.04 | 12.31 | 1.81 | 0.75 |
-| 55,320 × 57,844 | 3 | 102.92 | 86.56 | 4.82 | 0.77 |
-
-A pan in this test prepares a new viewport from pixels already in memory.
-At fit, the mean difference between the two outputs was less than one
-8-bit code value per color channel in fully opaque pixels.

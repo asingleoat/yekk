@@ -168,7 +168,7 @@ fn run(argc: c_int, argv: [*][*:0]const u8) !void {
         defer image.destroy();
         output("{{\"mode\":\"load\",\"wall_ms\":{d:.3}}}\n", .{(n.now() - load_started) * 1000});
         const presentation = @import("presentation.zig");
-        var renderer: presentation.Renderer = .{ .viewport_sampler = presentation.samplerRequested() };
+        const renderer = try presentation.Renderer.init();
         defer renderer.deinit();
         const fit = @min(@as(f64, @floatFromInt(width)) / @as(f64, @floatFromInt(image.width)), @as(f64, @floatFromInt(height)) / @as(f64, @floatFromInt(image.height)));
         for (0..iterations) |step| {
@@ -184,7 +184,7 @@ fn run(argc: c_int, argv: [*][*:0]const u8) !void {
             const elapsed = (n.now() - started) * 1000;
             const after = usage();
             output("{{\"mode\":\"prepare\",\"step\":{d},\"wall_ms\":{d:.6},\"user_ms\":{d:.3},\"system_ms\":{d:.3},\"peak_rss_bytes\":{d},\"scale\":{d:.8}}}\n", .{ step, elapsed, cpuMs(after.ru_utime) - cpuMs(before.ru_utime), cpuMs(after.ru_stime) - cpuMs(before.ru_stime), after.ru_maxrss, scale });
-            if (step == 0) output("{{\"mode\":\"renderer\",\"device_budget_bytes\":{d},\"shared_frames\":{d},\"interpolate\":{any}}}\n", .{ if (@hasField(@TypeOf(renderer), "device_budget_bytes")) renderer.device_budget_bytes else @as(u64, 0), if (@hasField(@TypeOf(renderer), "shared_frames")) renderer.shared_frames.load(.monotonic) else @as(usize, 0), CGImageGetShouldInterpolate(rendered) });
+            if (step == 0) output("{{\"mode\":\"renderer\",\"interpolate\":{any}}}\n", .{CGImageGetShouldInterpolate(rendered)});
             if (dump_prefix) |prefix| try dumpRgba(rendered, prefix, step);
             if (checksum_surface) {
                 const provider = n.CGImageGetDataProvider(rendered);

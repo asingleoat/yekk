@@ -64,6 +64,7 @@ pub fn build(b: *std.Build) !void {
     const root = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     root.addImport("objc", bindings);
     root.addImport("tiff_pixels", tiff);
+    root.addImport("parallel", tiff.import_table.get("parallel").?);
     root.addImport("system", system);
     root.addImport("runtime", services);
     root.addImport("source", source);
@@ -160,15 +161,13 @@ pub fn build(b: *std.Build) !void {
     presentation_root.addImport("system", system);
     presentation_root.addImport("runtime", services);
     presentation_root.addImport("tiff_pixels", tiff);
+    presentation_root.addImport("parallel", tiff.import_table.get("parallel").?);
     presentation_root.addImport("raster", raster);
     presentation_root.addImport("source", source);
     presentation_root.addImport("pnm", pnm);
     presentation_root.addImport("png", png);
     presentation_root.addImport("jpeg", jpeg);
     codecs.addTo(presentation_root);
-    const presentation_options = b.addOptions();
-    presentation_options.addOption(bool, "gpu", b.option(bool, "test-gpu", "Also verify Core Image GPU color/sampling on this machine") orelse false);
-    presentation_root.addOptions("test_options", presentation_options);
     presentation_root.addLibraryPath(.{ .cwd_relative = tiff_path });
     presentation_root.linkSystemLibrary("tiff", .{});
     linkNative(b, presentation_root, sdk);
@@ -179,6 +178,7 @@ pub fn build(b: *std.Build) !void {
     bench_root.addImport("system", system);
     bench_root.addImport("runtime", services);
     bench_root.addImport("tiff_pixels", tiff);
+    bench_root.addImport("parallel", tiff.import_table.get("parallel").?);
     bench_root.addImport("raster", raster);
     bench_root.addImport("source", source);
     bench_root.addImport("pnm", pnm);
@@ -393,7 +393,7 @@ fn linkNative(b: *std.Build, module: *std.Build.Module, sdk: []const u8) void {
     module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
     module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
     module.linkSystemLibrary("objc", .{});
-    inline for (.{ "AppKit", "Foundation", "QuartzCore", "CoreGraphics", "CoreImage", "CoreText", "Metal", "IOSurface", "ImageIO", "CoreFoundation", "Accelerate" }) |framework| module.linkFramework(framework, .{});
+    inline for (.{ "AppKit", "Foundation", "QuartzCore", "CoreGraphics", "CoreText", "ImageIO", "CoreFoundation", "Accelerate" }) |framework| module.linkFramework(framework, .{});
 }
 
 fn tiffModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, system: *std.Build.Module, services: *std.Build.Module, portable: bool, raster: *std.Build.Module, source: *std.Build.Module) !*std.Build.Module {

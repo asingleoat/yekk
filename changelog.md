@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fit and pan large images faster on macOS. At 100% zoom, integer-aligned
+  views keep the original pixel samples.
+
 ## 0.2.9 — 2026-12-08
 
 - Open large 8-bit RGB TIFFs at fit and 100% zoom. Decode only the strips or
