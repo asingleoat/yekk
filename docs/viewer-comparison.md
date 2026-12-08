@@ -2,7 +2,8 @@
 
 This test measures time spent waiting while reviewing three photos.
 It compares Yekk, feh and imv on one Linux machine.
-See the [current results](../README.md#performance).
+Yekk also runs the same workflow on an Apple M1 Max.
+See the [benchmark results](benchmark-results.md).
 
 ## Task
 
@@ -24,15 +25,19 @@ Use the fastest complete run of six for each viewer and format.
 - AMD Ryzen 9 7950X, 16 cores; 125 GiB usable RAM. Other jobs ran on the machine.
 - Portable x86_64 Yekk 0.2.11, feh 3.13.1 and imv 5.0.1.
 - Three 239 MP RGB TIFF scans, 16 bits per channel, with Deflate compression, 1.09–1.24 GB each.
-- JPEG copies of the same photos: 23–24 MP RGB, 8 bits per channel, quality 90, 5–14 MB each.
-- PNG copies decoded from those JPEG files: the same pixels and dimensions,
-  8 bits per channel. Save with `vips pngsave --strip` to remove extra metadata.
+- The JPEG copies use 8-bit RGB and quality 90. Two measure 5400 × 4395
+  pixels and one measures 5400 × 4320 pixels. The files are 5–14 MB each.
+- The PNG copies use the same decoded pixels and dimensions as the JPEGs.
+  Use `vips pngsave --strip` to remove extra metadata.
 - A 960×640-pixel window on a private Xvfb X11 display at scale 1.
 - Yekk uses SDL software rendering; imv uses Mesa software OpenGL. feh uses Imlib2.
 - Yekk uses its default prefetch and cache policy. imv uses its default policy.
   feh uses a 2,047 MiB cache. This is one MiB below its
   [documented limit](https://man.finalrewind.org/1/feh/) and fits Imlib2's signed
   integer cache-size interface.
+- The macOS run uses the same files, actions and 960×640 viewport. A timing
+  hook in a v0.2.11 benchmark build records each Core Animation layer commit
+  and schedules the next action. It runs six times per format.
 
 Read all three files before starting each viewer process. This populates the OS
 file cache. Each process starts with no decoded images. The runner records
@@ -44,7 +49,7 @@ execution. Small differences remain inconclusive.
 
 ## Individual TIFF opens
 
-The open test uses the same Linux host and window size. It starts a separate
+The open test uses the same hosts and window size. It starts a separate
 viewer process for each fitted view and each 100% view. It uses one 239 MP RGB
 TIFF with 16 bits per channel and three larger RGB TIFFs with 8 bits per channel.
 The 604 MP TIFF uses LZW compression. The 1.63 GP and 3.20 GP TIFFs use Deflate.
@@ -52,25 +57,25 @@ Turn off Yekk prefetch. Read the test file into the OS cache before each
 open. Use the fastest of four successful runs. Retry imv failures with a
 120-second deadline to distinguish process exits from timeouts.
 
-The fit-to-100% test sends the zoom command half a second after the fitted view
-appears. RAM figures give peak resident memory for the viewer process and
-exclude the X11 server and test driver.
+RAM figures give peak resident memory for the viewer process.
 
 ## Measurement limits
 
-The test driver sends an X11 key event, then reads the complete client window.
-Timing stops when its pixels match an untimed reference for that viewer and task
-step. Startup timing begins before launching the common process supervisor.
-Earlier previews do not end the timer unless they match the reference.
+On Linux the test driver sends an X11 key event, then reads the complete client
+window. Timing stops when its pixels match an untimed reference for that viewer
+and task step. Earlier previews do not end the timer unless they match the
+reference. On macOS the timing ends when the app commits the requested view to
+its Core Animation layer. This endpoint precedes screen readback.
+Startup timing begins before launching the process supervisor on both systems.
 
 Reference captures must be stable and show the expected image and zoom.
 Each viewer has its own references because filtering and color conversion differ.
 The test checks when a view is ready, not equal image quality.
 
 Readback, hashing and a two-millisecond polling pause add measurement overhead.
-This is an off-screen CPU test. It does not measure physical screen latency,
-GPU performance, macOS performance, storage-cold loads or long browsing sessions
-under memory pressure. The scans are private and are not distributed.
+The Linux run uses an off-screen CPU renderer. The viewer tests do not measure
+physical screen latency, storage-cold loads or long browsing sessions under
+memory pressure. The scans are private and are not distributed.
 
 ## Repeat the task
 
@@ -108,12 +113,3 @@ Repeat with JPEG and PNG files, using a new output directory for each format.
 Inspect the reference captures before accepting timings. Raw measurements, logs
 and captures stay under `dist/`. GUI processes run under the supervisor and input
 is restricted to the display created by the script.
-
-The archived Yekk 0.2.2 comparison includes the [chart](assets/viewer-comparison.svg),
-[action times](assets/viewer-comparison.csv), and [build and image
-metadata](assets/viewer-comparison.json). Use this command to regenerate the chart.
-
-```sh
-python3 scripts/compare-viewers.py --plot-csv docs/assets/viewer-comparison.csv \
-  --output docs/assets/viewer-comparison.svg
-```

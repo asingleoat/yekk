@@ -56,17 +56,17 @@ It uses the full-resolution pixels at 100% zoom and for nearest-neighbor
 sampling. Nearest-neighbor sampling selects original pixels without averaging
 them. The full-resolution path also handles images without an overview.
 
-The [README benchmark](../README.md#performance) compares the portable v0.2.7
-and v0.2.11 packages on an Apple M1 Max and an AMD Ryzen 9 7950X. It uses two
+The [benchmark results](benchmark-results.md) use the portable Yekk 0.2.11
+packages on an Apple M1 Max and an AMD Ryzen 9 7950X. The test uses two
 16-bit RGB film scans of 9153×6230 and 17151×13958 pixels. Both store one
 resolution in compressed strips. Eight workers decode each image. The test
-reads each file into the OS cache before each run. The table gives the minimum
-of eight interleaved runs per version and image.
+reads each file into the OS cache before each run. Use the fastest of eight
+runs for each image and platform.
 
-macOS measures from the selection request to the first fitted layer commit at
-1024×768. Linux measures decode and software rendering at 1100×760 before
-window presentation. Both runs track memory allocation. The macOS pan test
-and a Linux viewer trace also check reuse of the full-resolution pixels.
+The decode-and-fit test measures decode and viewport preparation at 1100×760
+before window presentation. The fitted-view submission test measures from the
+selection request to the first view at 1024×768. On Linux it ends after SDL
+presentation. On macOS it ends at the Core Animation layer commit.
 
 ## PNM decoding
 
@@ -222,16 +222,6 @@ reads consecutive source rows. Workers use the same CPU budget as decoding.
 At 100% zoom, an integer-aligned view can copy the visible samples directly.
 See [color and presentation](presentation.md#macos).
 
-The [README benchmark](../README.md#performance) uses an 800 × 600 backing-pixel
-viewport on an Apple M1 Max. Fit prepares the first viewport from decoded pixels.
-Pan prepares a new view at 100% from resident pixels. The times exclude file
-reads, decoding, and screen presentation.
-
-Compare v0.2.11 with the last Core Image renderer build. Use 12 measured runs
-per build and image, with four for the 55,320 × 57,844 RGB8 TIFF. Interleave
-builds and report the fastest measured runs. The four smaller inputs are
-4096 × 4096 RGB8 and RGB16 TIFFs, a 4096 × 3072 JPEG, and a Sony ARW.
-
 ### Linux
 
 Linux caches smaller versions of the source image. Each level halves width and
@@ -252,6 +242,17 @@ The renderer skips pixels outside the image area. It converts background colors
 once per frame and selects opaque or alpha-processing code outside pixel loops.
 Workers notify the UI when results are ready. Normal requests need no polling delay.
 See [presentation](presentation.md) for native display surfaces and color calculations.
+
+### Viewport benchmark
+
+The [benchmark results](benchmark-results.md) use an 800 × 600 backing-pixel
+viewport on both systems. Fit prepares the first viewport from decoded pixels.
+The pan test prepares four 100% views with 64-pixel steps and measures the fourth
+view. The times exclude file reads, decoding, and screen presentation.
+
+Use the fastest of eight runs per image and operation. The test inputs are a
+55,320 × 57,844 RGB8 TIFF, 4096 × 4096 RGB8 and RGB16 TIFFs, a 4096 × 3072 JPEG,
+and an 18 MP Sony RAW (5168 × 3448 pixels).
 
 ## Build mode
 
