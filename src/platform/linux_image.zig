@@ -9,6 +9,7 @@ const tiff = @import("tiff_pixels");
 const build_options = @import("build_options");
 const Extent = @import("raster").Extent;
 const source_file = @import("source");
+const webp = @import("webp_pixels");
 const jxl = @import("jxl_pixels");
 const raw = @import("raw_pixels");
 var decode_workers: usize = 1;
@@ -49,6 +50,14 @@ pub fn probeWithCancel(path: [*:0]const u8, result: *Metadata, cancel: ?*const s
     if (cancel) |flag| if (flag.load(.acquire)) return -1;
     const file = source_file.open(std.mem.span(path), false) catch return -1;
     defer file.close();
+    if (file.format == .webp) {
+        const plan = webp.Plan.read(file, cancel) catch return -1;
+        if (plan.extent()) |size| {
+            result.* = .{ .width = size.width, .height = size.height, .bits = 8, .alpha = plan.still.?.alpha };
+            @memcpy(result.format[0..4], "webp");
+            return 0;
+        }
+    }
     if (std.meta.activeTag(file.format) == .jxl) {
         const header = jxl.probe(file, cancel) catch return -1;
         result.* = .{ .width = header.extent.width, .height = header.extent.height, .bits = header.bits, .alpha = !header.opaque_source };
@@ -102,12 +111,11 @@ pub fn probeWithCancel(path: [*:0]const u8, result: *Metadata, cancel: ?*const s
 }
 pub fn formats() void {
     inline for (source_file.raw_suffixes) |suffix| _ = c.puts(suffix);
-    inline for (.{ ".bmp", ".pbm", ".pgm", ".ppm", ".pnm", ".jxl", ".png", ".jpg", ".jpeg", ".jpe", ".jfif" }) |suffix| _ = c.puts(suffix);
+    inline for (.{ ".bmp", ".pbm", ".pgm", ".ppm", ".pnm", ".webp", ".jxl", ".png", ".jpg", ".jpeg", ".jpe", ".jfif" }) |suffix| _ = c.puts(suffix);
     // Report enabled image readers, rather than every installed native plugin.
     inline for (.{
         .{ "tiffload_source", .{ ".tif", ".tiff" } },
         .{ "gifload_source", .{".gif"} },
-        .{ "webpload_source", .{".webp"} },
         .{ "heifload_source", .{ ".heic", ".heif", ".avif" } },
     }) |entry| {
         if (c.vips_operation_new(entry[0])) |operation| {
@@ -317,6 +325,20 @@ pub fn loadOpened(prefix_bytes: usize, allocator: std.mem.Allocator, path: [*:0]
             defer releaseTemporary(bytes);
             const decoded = try plan.decode(allocator, options);
             return wrapProfiled(decoded, allocator, owner_offset, plan.opaqueSource(), if (plan.profile) |profile| profile.gray else false);
+        }
+    }
+    if (kind == .webp) {
+        const plan = try webp.Plan.read(file, load_options.cancel);
+        if (plan.still != null) {
+            const workers = try acquireWorkers(2, load_options);
+            defer _ = busy_workers.fetchSub(workers, .release);
+            const result = (try plan.load(allocator, .{
+                .prefix_bytes = owner_offset + @sizeOf(Owner),
+                .raw_retirement = !build_options.debug_allocator,
+                .threaded = workers > 1,
+                .cancel = load_options.cancel,
+            }, reserveTemporary, releaseTemporary)).?;
+            return wrapProfiled(result.decoded, allocator, owner_offset, result.opaque_source, false);
         }
     }
     if (kind == .jxl) {

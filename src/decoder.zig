@@ -3,6 +3,7 @@
 //! pixels; retain native precision; one Yekk allocation per representation.
 const std = @import("std");
 const n = @import("platform/native.zig");
+const webp = @import("webp_pixels");
 const jxl = @import("jxl_pixels");
 const raw = @import("raw_pixels");
 
@@ -50,6 +51,25 @@ pub fn loadWithLimits(path: []const u8, max_pixel: u32, allocator: std.mem.Alloc
     const opened = try preflight(path, true);
     defer opened.close();
     const source_format = std.meta.activeTag(opened.format);
+    if (source_format == .webp) {
+        const plan = try webp.Plan.read(opened, limits.cancel);
+        if (max_pixel == 0) {
+            const workers = if (limits.tiff_workers == 0) n.performanceCores() else limits.tiff_workers;
+            if (try plan.load(allocator, .{
+                .prefix_bytes = @sizeOf(Image),
+                .raw_retirement = limits.raw_retirement,
+                .threaded = workers > 1,
+                .cancel = limits.cancel,
+            }, reservePhoto, releasePhoto)) |result| {
+                const space = pixelSpace(result.decoded, false) catch |err| {
+                    result.decoded.deinit();
+                    return err;
+                };
+                defer n.CFRelease(space);
+                return @import("tiff_decoder.zig").fromDecodedChannels(result.decoded, space, .webp, !result.opaque_source, false);
+            }
+        }
+    }
     if (source_format == .jxl) {
         const result = try jxl.load(opened, allocator, .{
             .prefix_bytes = @sizeOf(Image),
@@ -218,6 +238,14 @@ pub fn metadataWithCancel(path: []const u8, cancel: ?*const std.atomic.Value(boo
         var result: Metadata = .{ .width = size.width, .height = size.height, .format_len = 3, .alpha = if (header) |value| !value.opaque_source else false };
         @memcpy(result.format[0..3], if (source_format == .jxl) "jxl" else "raw");
         return result;
+    }
+    if (source_format == .webp) {
+        const plan = try webp.Plan.read(opened, cancel);
+        if (plan.extent()) |size| {
+            var result: Metadata = .{ .width = size.width, .height = size.height, .format_len = 4, .alpha = plan.still.?.alpha };
+            @memcpy(result.format[0..4], "webp");
+            return result;
+        }
     }
     if (source_format == .jpeg) {
         const plan = try @import("jpeg").Plan.read(opened, cancel);

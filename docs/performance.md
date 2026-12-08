@@ -123,6 +123,23 @@ These paths reuse the worker queues and decoded-image cache. They do not add
 decode work to the UI thread. Production can return completed temporary-buffer
 pages to the OS while retaining decoded pixels.
 
+## WebP decoding
+
+For still WebP images, libwebp writes 8-bit RGBA pixels directly to the
+image allocation. The same allocation holds the compressed input and any
+embedded ICC profile. Yekk checks chunk bounds and applies Exif orientation
+before rendering. Animated WebP files use the existing readers and display
+their first frame. See the [WebP container specification](https://developers.google.com/speed/webp/docs/riff_container).
+
+The table compares full-image load times for a 5400×4395 photograph against
+Yekk v0.2.8. It gives the fastest of 16 runs per build and encoding.
+Runs used a warm file cache and were interleaved. Timing stops before rendering.
+
+| System | Lossy WebP | Lossless WebP |
+| --- | ---: | ---: |
+| Apple M1 Max | 529 to 450 ms | 618 to 598 ms |
+| AMD Ryzen 9 7950X | 367 to 258 ms | 421 to 332 ms |
+
 ## JPEG XL and camera RAW
 
 libjxl reads JPEG XL in blocks and writes the first image into the cache.

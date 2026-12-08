@@ -31,7 +31,7 @@ pub fn exists(path: []const u8) bool {
     return files.stat(terminated.ptr, &stat) == 0 or (runtime.errno().* != c.ENOENT and runtime.errno().* != c.ENOTDIR);
 }
 
-pub const Format = union(enum) { other, tiff, pnm, png, jpeg, jxl, raw, bmp: @import("bmp").Header };
+pub const Format = union(enum) { other, tiff, pnm, png, jpeg, webp, jxl, raw, bmp: @import("bmp").Header };
 pub const raw_suffixes = .{ ".arw", ".sr2", ".srf", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".raf", ".dng", ".orf", ".rw2", ".pef", ".srw" };
 pub fn rawCandidate(path: []const u8) bool {
     const std = @import("std");
@@ -92,20 +92,21 @@ pub fn open(path: [:0]const u8, completeness: bool) Error!Open {
     errdefer _ = c.close(fd);
     var stat: c.struct_stat = undefined;
     if (files.fstat(fd, &stat) != 0 or stat.st_mode & c.S_IFMT != c.S_IFREG or stat.st_size < 2) return error.UnreadableImage;
-    var signature: [8]u8 = undefined;
+    var signature: [12]u8 = undefined;
     const count = runtime.pread(fd, &signature, signature.len, 0);
     if (count < 2) return error.UnreadableImage;
-    if (count == signature.len and std.mem.eql(u8, &signature, "\x89PNG\r\n\x1a\n")) {
+    if (count >= 8 and std.mem.eql(u8, signature[0..8], "\x89PNG\r\n\x1a\n")) {
         var tail: [12]u8 = undefined;
         if (stat.st_size < 20 or runtime.pread(fd, &tail, tail.len, stat.st_size - 12) != tail.len or !std.mem.eql(u8, &tail, "\x00\x00\x00\x00IEND\xae\x42\x60\x82")) return error.IncompleteImage;
     } else if (completeness and signature[0] == 0xff and signature[1] == 0xd8) {
         try @import("jpeg_container.zig").validate(fd, @intCast(stat.st_size));
     }
     var format: Format = .other;
-    if (count == 8 and std.mem.eql(u8, &signature, "\x89PNG\r\n\x1a\n")) format = .png;
+    if (count >= 8 and std.mem.eql(u8, signature[0..8], "\x89PNG\r\n\x1a\n")) format = .png;
     if (signature[0] == 0xff and signature[1] == 0xd8) format = .jpeg;
     if (count >= 4 and (std.mem.eql(u8, signature[0..4], "II\x2a\x00") or std.mem.eql(u8, signature[0..4], "MM\x00\x2a") or std.mem.eql(u8, signature[0..4], "II\x2b\x00") or std.mem.eql(u8, signature[0..4], "MM\x00\x2b"))) format = .tiff;
-    if ((signature[0] == 0xff and signature[1] == 0x0a) or (count == 8 and std.mem.eql(u8, &signature, "\x00\x00\x00\x0cJXL "))) format = .jxl;
+    if ((signature[0] == 0xff and signature[1] == 0x0a) or (count >= 8 and std.mem.eql(u8, signature[0..8], "\x00\x00\x00\x0cJXL "))) format = .jxl;
+    if (count == signature.len and std.mem.eql(u8, signature[0..4], "RIFF") and std.mem.eql(u8, signature[8..12], "WEBP")) format = .webp;
     if (signature[0] == 'P' and signature[1] >= '1' and signature[1] <= '6') format = .pnm;
     if (signature[0] == 'B' and signature[1] == 'M') {
         var header: [138]u8 = undefined;

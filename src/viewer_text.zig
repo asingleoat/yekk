@@ -83,6 +83,7 @@ fn readCamera(path: [:0]const u8, out: *Text, cancel: *const std.atomic.Value(bo
     const range = switch (file.format) {
         .jpeg => (@import("jpeg").Plan.read(file, cancel) catch return).exif,
         .png => (@import("png").Plan.read(file, cancel) catch return).exif,
+        .webp => (@import("webp_pixels").Plan.read(file, cancel) catch return).exif,
         .tiff, .raw => source.Range{ .file = file, .offset = 0, .length = @intCast(file.stamp.bytes) },
         else => null,
     } orelse return;

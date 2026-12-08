@@ -109,6 +109,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pnm })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = png })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = jpeg })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = codecs.webp })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source.import_table.get("bmp").? })).step);
     test_step.dependOn(&run_core.step);
     test_step.dependOn(&b.addRunArtifact(catalog_tests).step);
@@ -238,6 +239,7 @@ fn buildLinux(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const bindings_module = bindings.createModule();
     const codecs = try photoModules(b, target, optimize, source, raster, tiff.import_table.get("pixel_storage").?, portable);
     codecs.addTo(native);
+    root.addImport("webp_pixels", codecs.webp);
     native.addImport("linux_bindings", bindings_module);
     native.addImport("geometry", geometry);
     native.addImport("color", color);
@@ -281,6 +283,9 @@ fn buildLinux(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const jpeg_tests = b.addTest(.{ .root_module = jpeg });
     linuxLibC(b, jpeg_tests);
     tests.dependOn(&b.addRunArtifact(jpeg_tests).step);
+    const webp_tests = b.addTest(.{ .root_module = codecs.webp });
+    linuxLibC(b, webp_tests);
+    tests.dependOn(&b.addRunArtifact(webp_tests).step);
     const png_tests = b.addTest(.{ .root_module = png });
     linuxLibC(b, png_tests);
     tests.dependOn(&b.addRunArtifact(png_tests).step);
@@ -302,6 +307,7 @@ fn buildLinux(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     decoder_tests.addImport("geometry", geometry);
     decoder_tests.addImport("linux", native);
     decoder_tests.addImport("jpeg", jpeg);
+    decoder_tests.addImport("webp_pixels", codecs.webp);
     decoder_tests.addImport("png", png);
     decoder_tests.addImport("build_options", runtime_module);
     try linkLinux(b, decoder_tests, portable);
@@ -503,10 +509,12 @@ fn jpegModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 }
 
 const PhotoModules = struct {
+    webp: *std.Build.Module,
     jxl: *std.Build.Module,
     raw: *std.Build.Module,
 
     fn addTo(self: PhotoModules, module: *std.Build.Module) void {
+        module.addImport("webp_pixels", self.webp);
         module.addImport("jxl_pixels", self.jxl);
         module.addImport("raw_pixels", self.raw);
     }
@@ -515,6 +523,7 @@ const PhotoModules = struct {
 fn photoModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, source: *std.Build.Module, raster: *std.Build.Module, storage: *std.Build.Module, portable: bool) !PhotoModules {
     var modules: PhotoModules = undefined;
     inline for (.{
+        .{ "webp", "YEKK_WEBP_INCLUDE", "YEKK_WEBP_LIB", .{"webp"}, .{"libwebp"} },
         .{ "jxl", "YEKK_JXL_INCLUDE", "YEKK_JXL_LIB", .{ "jxl", "jxl_threads" }, .{ "libjxl", "libjxl_threads" } },
         .{ "raw", "YEKK_RAW_INCLUDE", "YEKK_RAW_LIB", .{"raw_r"}, .{"libraw_r"} },
     }) |codec| {
@@ -534,15 +543,20 @@ fn photoModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             const flags = b.run(try std.mem.concat(b.allocator, []const u8, &.{ &.{ "pkg-config", "--cflags-only-I" }, packages }));
             var includes = std.mem.tokenizeAny(u8, flags, " \t\r\n");
             while (includes.next()) |flag| bindings.addSystemIncludePath(.{ .cwd_relative = flag[2..] });
-            // These libraries are shared, including in the portable package.
-            // Their ELF dependencies select the matching C++ runtime.
-            const libs = b.run(try std.mem.concat(b.allocator, []const u8, &.{ &.{ "pkg-config", "--libs-only-L" }, packages }));
-            try linkLinuxLibraries(b, module, false, libs);
-            inline for (codec[3]) |name| module.linkSystemLibrary(name, .{ .use_pkg_config = .no });
-            if (portable) {
-                const paths = b.graph.environ_map.get("YEKK_RELEASE_LIB_DIRS") orelse return error.EnterPortableLinuxBuild;
-                var dirs = std.mem.tokenizeScalar(u8, paths, ':');
-                while (dirs.next()) |dir| module.addRPath(.{ .cwd_relative = dir });
+            if (comptime std.mem.eql(u8, codec[0], "webp")) {
+                const link_flags: []const []const u8 = if (portable) &.{ "pkg-config", "--static", "--libs-only-L", "--libs-only-l", "libwebp" } else &.{ "pkg-config", "--libs-only-L", "--libs-only-l", "libwebp" };
+                try linkLinuxLibraries(b, module, portable, b.run(link_flags));
+            } else {
+                // These libraries are shared, including in the portable package.
+                // Their ELF dependencies select the matching C++ runtime.
+                const libs = b.run(try std.mem.concat(b.allocator, []const u8, &.{ &.{ "pkg-config", "--libs-only-L" }, packages }));
+                try linkLinuxLibraries(b, module, false, libs);
+                inline for (codec[3]) |name| module.linkSystemLibrary(name, .{ .use_pkg_config = .no });
+                if (portable) {
+                    const paths = b.graph.environ_map.get("YEKK_RELEASE_LIB_DIRS") orelse return error.EnterPortableLinuxBuild;
+                    var dirs = std.mem.tokenizeScalar(u8, paths, ':');
+                    while (dirs.next()) |dir| module.addRPath(.{ .cwd_relative = dir });
+                }
             }
         }
         module.addImport(codec[0] ++ "_bindings", bindings.createModule());
