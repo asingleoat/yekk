@@ -927,7 +927,7 @@ fn frameKey(request: Request, result: Result) FrameKey {
     const view = result.view;
     const size = controls.orientedSize(result.width, result.height, request.rotation);
     const center = core.center(view, size, .{ .width = @floatFromInt(request.width), .height = @floatFromInt(request.height) });
-    return .{ .view = .{ .width = request.width, .height = request.height, .scale = view.scale, .x = center.x - size.width * view.scale / 2, .y = center.y - size.height * view.scale / 2, .nearest = request.nearest, .transform = @as(c_uint, request.rotation) | (@as(c_uint, request.mirror) << 2), .fitted = view.surfacePurpose() == .overview }, .checker = request.checker };
+    return .{ .view = .{ .width = request.width, .height = request.height, .scale = view.scale, .x = center.x - size.width * view.scale / 2, .y = center.y - size.height * view.scale / 2, .nearest = view.useNearest(request.nearest), .transform = @as(c_uint, request.rotation) | (@as(c_uint, request.mirror) << 2), .fitted = view.surfacePurpose() == .overview }, .checker = request.checker };
 }
 fn borrowResult(request: Request, image: *Image, version: u64, requested_at: f64) ?Result {
     if (!bareView(request)) return null;
@@ -3259,6 +3259,30 @@ test "magnification keeps edge samples opaque and clips the projected image boun
     const pixels: [*]const u8 = @ptrCast(frame.pixels.?);
     for ([_]usize{ 0, 50, 99 }) |x| try std.testing.expectEqual(@as(u8, 128), pixels[(50 * 200 + x) * 4]);
 }
+
+test "magnified viewer frames duplicate source pixels on odd-sized viewports" {
+    try initTestDecoder();
+    const image = try decodeWithAllocator("tests/fixtures/linear-edges.png", std.testing.allocator);
+    defer image.destroy();
+    const request: Request = .{ .width = 5, .height = 3, .view = .{ .manual = true, .scale = 2 } };
+    const result = resultFor(request, image, 1, 0);
+    const key = frameKey(request, result);
+    try std.testing.expect(key.view.nearest);
+    try std.testing.expectEqual(@as(c_int, 0), native.render.testOutput(1, 0));
+    try std.testing.expectEqual(@as(c_int, 0), native.render.begin());
+    defer native.render.end();
+    var frame: native.Frame = .{};
+    defer native.render.free(&frame);
+    try std.testing.expectEqual(@as(c_int, 0), native.render.prepare(&image.pixels, key.view, "", false, &frame));
+    const pixels = native.types.bytes(frame.pixels.?, frame.bytes);
+    const left: usize = @intFromFloat(key.view.x);
+    const row: usize = @intFromFloat(key.view.y);
+    for ([_]u8{ 0, 0, 255, 255 }, 0..) |expected, i| {
+        const offset = (row * 5 + left + i) * 4;
+        try std.testing.expectEqualSlices(u8, &.{ expected, expected, expected, 255 }, pixels[offset..][0..4]);
+    }
+}
+
 test "display profile changes retire old transforms, reject stale frames and fall back from invalid profiles" {
     try initTestDecoder();
     const image = try decodeWithAllocator("tests/fixtures/linear-gray.png", std.testing.allocator);

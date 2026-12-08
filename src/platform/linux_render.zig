@@ -493,7 +493,10 @@ fn buildView(image: *Image, view: View, format: ViewFormat) !Canvas {
         if (raw) {
             try check(c.vips_extract_area(source, &intermediate, @as(c_int, @intFromFloat(@as(f64, @floatFromInt(left)) - x)), @as(c_int, @intFromFloat(@as(f64, @floatFromInt(top)) - y)), right - left, bottom - top, @as(?*anyopaque, null)));
         } else {
-            try check(c.vips_affine(source, &intermediate, scale, @as(f64, 0), @as(f64, 0), scale, "oarea", area, "odx", x + (scale - 1) / 2, "ody", y + (scale - 1) / 2, "extend", @as(c_int, c.VIPS_EXTEND_COPY), "interpolate", interpolate, "premultiplied", @as(c_int, 1), @as(?*anyopaque, null)));
+            // The nearest interpolator truncates to the source pixel box.
+            // At magnification, map output centers into those boxes.
+            const offset = if (nearest and scale > 1) -0.5 else (scale - 1) / 2;
+            try check(c.vips_affine(source, &intermediate, scale, @as(f64, 0), @as(f64, 0), scale, "oarea", area, "odx", x + offset, "ody", y + offset, "extend", @as(c_int, c.VIPS_EXTEND_COPY), "interpolate", interpolate, "premultiplied", @as(c_int, 1), @as(?*anyopaque, null)));
         }
         // Opaque production views stay RGB. The float reference/overlay path
         // explicitly requests coverage before transparent padding is added.

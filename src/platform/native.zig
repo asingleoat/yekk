@@ -2,6 +2,9 @@
 //! Opaque Core Foundation objects follow Create/Copy ownership rules.
 pub const Ref = *const anyopaque;
 pub extern "c" fn CACurrentMediaTime() f64;
+pub extern "c" var kCAFilterNearest: Ref;
+pub extern "c" var kCAFilterLinear: Ref;
+pub extern "c" var kCAFilterTrilinear: Ref;
 pub extern "c" var NSRunLoopCommonModes: Ref;
 pub fn availableMemory() u64 {
     const c = @import("system");

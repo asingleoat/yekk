@@ -196,7 +196,8 @@ test "nearest viewport rendering duplicates pixels without another source alloca
         defer renderer.deinit();
         const image = try decoder.loadWithAllocator("tests/fixtures/alpha.content", 0, counted.allocator());
         defer image.destroy();
-        const rendered = try renderer.render(image, .{ .width = 6, .height = 4, .transform = .{ .a = 2, .b = 0, .c = 0, .d = 2 }, .nearest = true }, .interaction);
+        const zoom: @import("core.zig").View = .{ .scale = 2 };
+        const rendered = try renderer.render(image, .{ .width = 6, .height = 4, .transform = .{ .a = zoom.scale, .b = 0, .c = 0, .d = zoom.scale }, .nearest = zoom.useNearest(false) }, .interaction);
         var reference: [24]u8 = undefined;
         var pixels: [96]u8 = undefined;
         try rgba8(image.native, &reference, 3, 2);

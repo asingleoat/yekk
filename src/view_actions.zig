@@ -3,8 +3,8 @@ const actions = @import("actions.zig");
 const core = @import("core.zig");
 pub fn apply(action: actions.Action, settings: *actions.Settings, view: *core.View, viewport: core.Size) bool {
     switch (action) {
-        .zoom_in => view.zoom(settings.zoom_step, 0, 0),
-        .zoom_out => view.zoom(1 / settings.zoom_step, 0, 0),
+        .zoom_in => view.stepZoom(settings.zoom_step, .in),
+        .zoom_out => view.stepZoom(settings.zoom_step, .out),
         .actual, .fit, .shrink, .fill, .fit_width, .fit_height => {
             view.mode = switch (action) {
                 .actual => .actual,

@@ -88,8 +88,9 @@ Combine `-Z -.` to enlarge or reduce images to fit. Fullscreen reduces large
 images by default. With automatic sizing, a numeric `--zoom` value limits the
 zoom. For example, `-Z -. --zoom 150` fits images without enlarging beyond 150%.
 
-The default zoom increment multiplies the current zoom by 1.25 when zooming in.
-Zooming out divides it by 1.25. For example, 100% becomes 125% or 80%.
+The default zoom increment is a factor of 1.25. For example, the zoom actions
+step from 100% to 125% or 80%. They also stop at powers of two, such as 25%,
+50%, 100%, 200%, and 400%, regardless of the window size.
 
 `--keep-zoom-vp` keeps the image's top-left position when switching images.
 Panning is constrained separately on each axis: smaller images remain inside the
@@ -342,7 +343,7 @@ Hold an arrow key to repeat navigation or zoom at the system repeat rate.
 | h | Pause or resume the slideshow. |
 | + / - | Increase / decrease the file-change check interval. |
 | a / d | Show or hide command labels / filename. |
-| A | Switch between smooth scaling and nearest-neighbor scaling. |
+| A | Toggle forced nearest-neighbor scaling. Above 100%, Yekk always uses nearest-neighbor scaling. |
 | i / ? | Show image information / key bindings. |
 | Delete | Remove the image from the list without deleting the file. |
 | Ctrl + Delete | Request confirmation before moving the file to Trash. |

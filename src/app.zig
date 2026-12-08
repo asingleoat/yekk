@@ -263,6 +263,7 @@ const State = struct {
     show_info: bool = false,
     show_help: bool = false,
     nearest: bool = false,
+    layer_nearest: bool = false,
     dragging: ?n.Point = null,
     last_slide: f64 = 0,
     last_watch: f64 = 0,
@@ -605,10 +606,16 @@ fn prepared(id: usize, image: *Image, view: core.View) Prepared {
         .pixels = .{
             .width = @intFromFloat(@max(1, @min(16384, @round(vp.width)))),
             .height = @intFromFloat(@max(1, @min(16384, @round(vp.height)))),
-            .nearest = s.nearest,
+            .nearest = view.useNearest(s.nearest),
             .transform = .{ .a = a, .b = b, .c = c0, .d = d, .tx = if (actual_size) @round(tx) else tx, .ty = if (actual_size) @round(ty) else ty },
         },
     };
+}
+fn setLayerSampling(nearest: bool) void {
+    if (s.layer_nearest == nearest) return;
+    s.layer_nearest = nearest;
+    s.layer.msgSend(void, "setMinificationFilter:", .{if (nearest) n.kCAFilterNearest else n.kCAFilterTrilinear});
+    s.layer.msgSend(void, "setMagnificationFilter:", .{if (nearest) n.kCAFilterNearest else n.kCAFilterLinear});
 }
 fn previewTransform(next: Prepared) void {
     const old = s.render_presented orelse return;
@@ -631,6 +638,7 @@ fn previewTransform(next: Prepared) void {
     const transaction = cls("CATransaction");
     transaction.msgSend(void, "begin", .{});
     transaction.msgSend(void, "setDisableActions:", .{true});
+    setLayerSampling(next.pixels.nearest);
     s.layer.msgSend(void, "setContentsScale:", .{backing});
     s.layer.msgSend(void, "setBounds:", .{n.rect(0, 0, @as(f64, @floatFromInt(old.pixels.width)) / backing, @as(f64, @floatFromInt(old.pixels.height)) / backing)});
     s.layer.msgSend(void, "setAffineTransform:", .{transform});
@@ -832,6 +840,7 @@ fn applyPrepared(wanted: Prepared, revision: u64, surface: n.Ref) bool {
     const previous_surface = s.presented_surface;
     if (previous_surface != surface) s.presented_surface = n.CFRetain(surface);
     const started = n.now();
+    setLayerSampling(wanted.pixels.nearest);
     s.layer.msgSend(void, "setContents:", .{surface});
     s.layer.msgSend(void, "setContentsScale:", .{backing});
     s.layer.msgSend(void, "setAffineTransform:", .{n.Affine{ .a = 1, .b = 0, .c = 0, .d = 1 }});
@@ -1356,12 +1365,6 @@ fn applySettings() void {
     s.cli.apply(&s.settings);
     s.text = s.cli.text;
     s.nearest = s.settings.nearest;
-    if (s.nearest) {
-        const sampler = string("nearest");
-        defer sampler.release();
-        s.layer.msgSend(void, "setMinificationFilter:", .{sampler});
-        s.layer.msgSend(void, "setMagnificationFilter:", .{sampler});
-    }
     s.window.msgSend(void, "invalidateCursorRectsForView:", .{s.view});
     s.show_actions = s.cli.draw_actions;
     s.show_filename = s.cli.draw_filename;
@@ -2198,12 +2201,6 @@ fn perform(action: Action) void {
         },
         .nearest => {
             s.nearest = !s.nearest;
-            const filter = string(if (s.nearest) "nearest" else "trilinear");
-            const magnification = string(if (s.nearest) "nearest" else "linear");
-            defer magnification.release();
-            defer filter.release();
-            s.layer.msgSend(void, "setMagnificationFilter:", .{magnification});
-            s.layer.msgSend(void, "setMinificationFilter:", .{filter});
             layout();
         },
         .background => {

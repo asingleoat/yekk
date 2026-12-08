@@ -13,6 +13,8 @@ A backing pixel is one pixel in the window's drawing buffer.
 Window coordinates can use different units on high-DPI displays.
 At actual size, one source pixel maps to one backing pixel.
 Transforms calculate scale, rotation, mirroring and pan in these pixel coordinates.
+Above actual size, nearest-neighbor sampling keeps the edges of enlarged
+source pixels sharp.
 
 Filtering uses linear-light values, which represent light intensity.
 For sRGB output, a 50% black/white mix is about 188 on an 8-bit scale.
