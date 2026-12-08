@@ -56,8 +56,8 @@ It uses the full-resolution pixels at 100% zoom and for nearest-neighbor
 sampling. Nearest-neighbor sampling selects original pixels without averaging
 them. The full-resolution path also handles images without an overview.
 
-The [README benchmark](../README.md#large-tiffs) compares the portable v0.2.7
-and v0.2.8 packages on an Apple M1 Max and an AMD Ryzen 9 7950X. It uses two
+The [README benchmark](../README.md#performance) compares the portable v0.2.7
+and v0.2.11 packages on an Apple M1 Max and an AMD Ryzen 9 7950X. It uses two
 16-bit RGB film scans of 9153×6230 and 17151×13958 pixels. Both store one
 resolution in compressed strips. Eight workers decode each image. The test
 reads each file into the OS cache before each run. The table gives the minimum
@@ -222,22 +222,15 @@ reads consecutive source rows. Workers use the same CPU budget as decoding.
 At 100% zoom, an integer-aligned view can copy the visible samples directly.
 See [color and presentation](presentation.md#macos).
 
-These Apple Silicon measurements use an 800 × 600 backing-pixel viewport.
-Both builds use the same decoder and TIFF overviews. Fit prepares the first
-viewport from decoded pixels. Pan prepares a new view at 100% from resident
-pixels. The times exclude file reads, decoding, and screen presentation.
+The [README benchmark](../README.md#performance) uses an 800 × 600 backing-pixel
+viewport on an Apple M1 Max. Fit prepares the first viewport from decoded pixels.
+Pan prepares a new view at 100% from resident pixels. The times exclude file
+reads, decoding, and screen presentation.
 
-| Source | Core Image fit | Zig fit | Core Image pan | Zig pan |
-| --- | ---: | ---: | ---: | ---: |
-| 4096 × 4096 RGB8 TIFF | 31.6 ms | 3.1 ms | 1.84 ms | 0.20 ms |
-| 4096 × 4096 RGB16 TIFF | 31.5 ms | 3.1 ms | 1.19 ms | 0.50 ms |
-| 4096 × 3072 JPEG | 36.6 ms | 3.0 ms | 0.94 ms | 0.26 ms |
-| Sony ARW | 51.1 ms | 4.6 ms | 2.79 ms | 0.50 ms |
-| 55,320 × 57,844 RGB8 TIFF | 102.9 ms | 8.3 ms | 5.10 ms | 0.30 ms |
-
-The table gives the lowest times from 12 interleaved runs per build and image.
-The largest TIFF had four runs per build. In fully opaque fit pixels, the mean
-absolute difference was at most 1.03 steps per 8-bit color channel.
+Compare v0.2.11 with the last Core Image renderer build. Use 12 measured runs
+per build and image, with four for the 55,320 × 57,844 RGB8 TIFF. Interleave
+builds and report the fastest measured runs. The four smaller inputs are
+4096 × 4096 RGB8 and RGB16 TIFFs, a 4096 × 3072 JPEG, and a Sony ARW.
 
 ### Linux
 

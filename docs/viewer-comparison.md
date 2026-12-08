@@ -2,6 +2,7 @@
 
 This test measures time spent waiting while reviewing three photos.
 It compares Yekk, feh and imv on one Linux machine.
+See the [current results](../README.md#performance).
 
 ## Task
 
@@ -16,35 +17,12 @@ return visits. Wait one second after each 100% view. Do not pause after a fit re
 These pauses allow background loading and represent inspection time.
 
 The main result is the sum of the 14 action times, excluding the fixed pauses.
-Each time bar shows the fastest complete run of six. Colors separate the first
-photo, the next two photos and the two return visits. Ticks show all six runs.
-All parts of a bar come from the same run.
-Memory bars show the largest sampled peak viewer RSS across the six runs. RSS is memory
-held in RAM by that process; it excludes the separate display server and test driver.
-
-## Results
-
-| Images | Viewer | Minimum wait (s) | Maximum wait (s) | Peak RAM (GiB) |
-| --- | --- | ---: | ---: | ---: |
-| TIFF | Yekk | 2.04 | 2.68 | 5.99 |
-| TIFF | feh | 20.13 | 26.41 | 4.62 |
-| TIFF | imv | 32.38 | 43.19 | 5.51 |
-| JPEG | Yekk | 1.14 | 1.66 | 0.61 |
-| JPEG | feh | 1.71 | 2.08 | 0.28 |
-| JPEG | imv | 2.56 | 3.12 | 0.57 |
-| PNG | Yekk | 1.21 | 1.44 | 0.69 |
-| PNG | feh | 2.19 | 2.45 | 0.32 |
-| PNG | imv | 3.57 | 4.21 | 0.56 |
-
-The first 100% TIFF view took 27–37 ms in three Yekk runs and 302–581 ms in the
-other three. feh and imv took 15–35 ms for that action. For the first fitted JPEG
-view, minimum time was 0.41 s for feh and 0.77 s for Yekk.
+Use the fastest complete run of six for each viewer and format.
 
 ## Conditions
 
 - AMD Ryzen 9 7950X, 16 cores; 125 GiB usable RAM. Other jobs ran on the machine.
-- Dynamically linked Yekk source `c0691d2`, ReleaseFast, baseline CPU target,
-  debug allocator disabled; feh 3.13.1; imv 5.0.1.
+- Portable x86_64 Yekk 0.2.11, feh 3.13.1 and imv 5.0.1.
 - Three 239 MP RGB TIFF scans, 16 bits per channel, with Deflate compression, 1.09–1.24 GB each.
 - JPEG copies of the same photos: 23–24 MP RGB, 8 bits per channel, quality 90, 5–14 MB each.
 - PNG copies decoded from those JPEG files: the same pixels and dimensions,
@@ -57,14 +35,26 @@ view, minimum time was 0.41 s for feh and 0.77 s for Yekk.
   integer cache-size interface.
 
 Read all three files before starting each viewer process. This populates the OS
-file cache. Each process starts with no decoded images. This is a file-cache-warm
-test, not a storage-speed test. No host caches are flushed. Some processes still
-reported physical reads. The CSV records these as `physical_read_bytes`, a
-cumulative counter for each process.
+file cache. Each process starts with no decoded images. The runner records
+each process's cumulative physical reads as `physical_read_bytes`.
 
 Run all six viewer-order permutations once, in a fixed shuffled order. Keep every
 completed trial. Minimum times reduce the effect of unrelated work that can delay
 execution. Small differences remain inconclusive.
+
+## Individual TIFF opens
+
+The open test uses the same Linux host and window size. It starts a separate
+viewer process for each fitted view and each 100% view. It uses one 239 MP RGB
+TIFF with 16 bits per channel and three larger RGB TIFFs with 8 bits per channel.
+The 604 MP TIFF uses LZW compression. The 1.63 GP and 3.20 GP TIFFs use Deflate.
+Turn off Yekk prefetch. Read the test file into the OS cache before each
+open. Use the fastest of four successful runs. Retry imv failures with a
+120-second deadline to distinguish process exits from timeouts.
+
+The fit-to-100% test sends the zoom command half a second after the fitted view
+appears. RAM figures give peak resident memory for the viewer process and
+exclude the X11 server and test driver.
 
 ## Measurement limits
 
@@ -119,9 +109,9 @@ Inspect the reference captures before accepting timings. Raw measurements, logs
 and captures stay under `dist/`. GUI processes run under the supervisor and input
 is restricted to the display created by the script.
 
-See the [action times](assets/viewer-comparison.csv) and
-[build and image metadata](assets/viewer-comparison.json).
-The chart uses the CSV and its matching JSON report. Regenerate it with:
+The archived Yekk 0.2.2 comparison includes the [chart](assets/viewer-comparison.svg),
+[action times](assets/viewer-comparison.csv), and [build and image
+metadata](assets/viewer-comparison.json). Use this command to regenerate the chart.
 
 ```sh
 python3 scripts/compare-viewers.py --plot-csv docs/assets/viewer-comparison.csv \

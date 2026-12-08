@@ -4,32 +4,22 @@ The Linux test measures the time from starting a viewer to seeing the first fitt
 photo. A fitted view shows the whole photo within the available image area.
 Each program used its own window layout.
 
-- Yekk 0.2.4 developed the sensor data and cached the full-resolution pixels.
+- Yekk 0.2.11 developed the sensor data and cached the full-resolution pixels.
 - Geeqie 3.3 showed the JPEG stored in the RAW file by the camera. The Sony
   preview measured 1616×1080 pixels. [Geeqie manual](https://www.geeqie.org/help/GuideMainWindowMenus.html)
 - darktable 5.6.2 opened the photo in darkroom and developed the fitted view
   with its default processing settings. OpenCL was disabled. [darktable manual](https://docs.darktable.org/usermanual/5.6/en/darkroom/overview/)
 
-## Results
-
-The table shows the fastest trial for each file and viewer.
-
-| Camera | Yekk (s) | Geeqie (s) | darktable (s) |
-| --- | ---: | ---: | ---: |
-| Sony A7 III ARW | 0.79 | 1.60 | 3.40 |
-| Canon 5D Mark III CR2 | 0.93 | 1.77 | 3.42 |
-| Nikon D750 NEF | 0.95 | 1.78 | 3.43 |
-
-The chart in the [README](../README.md#camera-raw) shows all trials as ticks.
-The [CSV](assets/raw-comparison.csv) contains all 108 trials.
-Yekk reached the reference first in all 36 sets of three trials.
-The three programs apply different color and tone settings.
+The three programs apply different color and tone settings. The [current
+comparison](../README.md#performance) gives the fastest trial for each file
+and viewer. The previous [chart](assets/raw-comparison.svg) and
+[CSV](assets/raw-comparison.csv) record the Yekk 0.2.4 viewer comparison.
 
 ## Conditions
 
 - AMD Ryzen 9 7950X, Linux x86_64, private 1280×800 Xvfb display, CPU rendering.
-- Yekk used a native ReleaseFast build of tag `v0.2.4` with a baseline CPU target.
-  Geeqie and darktable came from the same locked Nixpkgs input.
+- Yekk used the portable x86_64 v0.2.11 package. Geeqie and darktable came
+  from the same locked Nixpkgs input.
 - Read each input into the OS file cache before starting the process. Each
   process had a fresh profile and empty image cache. darktable used an
   in-memory catalog and skipped the welcome screen. The test used a private
@@ -56,22 +46,12 @@ The M1 Max test measures the time to load the full 16-bit RAW image.
 It includes unpacking, development and pixel output. It ends before the
 viewer prepares the first fitted view.
 
-| Camera | v0.2.4 (ms) | v0.2.5 (ms) | Time saved (95% interval) | Peak RAM (MiB) |
-| --- | ---: | ---: | ---: | ---: |
-| Sony A7 III ARW | 362.6 | 327.9 | 8.2% (6.7–10.2%) | 436 → 458 |
-| Sony A7 III ARW, rotated 90° | 472.4 | 355.8 | 24.9% (24.4–25.3%) | 436 → 458 |
-| Canon 5D Mark III CR2 | 592.3 | 569.5 | 3.7% (3.4–4.2%) | 408 → 428 |
-| Nikon D750 NEF | 557.1 | 526.3 | 5.8% (5.2–6.3%) | 437 → 459 |
-
-Both builds used ReleaseFast, a baseline arm64 CPU target and eight decode
-workers. The files were in the OS file cache. The ARM Linux VM finished its
-unit tests during part of the run. Each image had 12 randomized groups.
-In each group, each version ran twice in ABBA or BAAB order. The table
-gives the median of the faster times in each group. The percentage uses
-time ratios from the same group. Peak RAM is the median of the process
-peaks for each version.
+The v0.2.4 and v0.2.11 builds use ReleaseFast, a baseline arm64 CPU target
+and eight decode workers. Read the file into the OS cache before each run.
+For each image, use twelve groups of four runs. Run each build twice per
+group in ABBA or BAAB order, chosen at random. Report the minimum time for
+each build.
 
 The rotated ARW is a copy of the Sony sample with EXIF orientation 6.
-All seven files in the pixel check gave matching full-image 16-bit
-checksums, including the rotated ARW and a DNG fixture.
-The [CSV](assets/raw-load-apple-silicon.csv) contains all timed trials.
+The [archived trials](assets/raw-load-apple-silicon.csv) compare v0.2.4 and
+v0.2.5.
