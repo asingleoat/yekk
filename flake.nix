@@ -89,7 +89,7 @@
           default = yekk;
           yekk = pkgs.stdenvNoCC.mkDerivation {
             pname = "yekk";
-            version = "0.2.8";
+            version = "0.2.9";
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [

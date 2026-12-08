@@ -5,9 +5,9 @@
 
 On macOS and Linux, Yekk can open a large TIFF at 100% zoom with
 `yekk --zoom 100 scan.tif`. Workers decode the strips or tiles that intersect the
-visible part of the image. This applies to supported 16-bit RGB TIFFs with
-top-left orientation when the first view needs at most half of the blocks.
-At higher zoom levels, a view can need fewer blocks.
+visible part of the image. This applies to supported 8-bit and 16-bit RGB TIFFs
+when the first view needs at most half of the blocks. The decoder maps the
+visible region through the orientation stored in the file.
 
 As you pan, Yekk decodes new blocks and keeps blocks it has already decoded.
 Returning to an area uses those pixels while the image stays in the cache.
@@ -15,11 +15,13 @@ All blocks share one image allocation. It reserves address space for the full
 image, and workers write pixels only for the blocks they decode.
 
 Fit-to-window needs pixels across the source image and decodes any remaining
-blocks. Rotation and mirroring also fill the remaining blocks in the current
-implementation. If you first open a single-resolution TIFF at fit-to-window,
-Yekk decodes the full image and reuses those pixels for detail views. For
-supported strips, it also builds a smaller image during decode to render the
-fitted view. Both sets of pixels share one allocation.
+blocks. Rotating or mirroring the view can also fill the remaining blocks.
+If you first open a single-resolution TIFF at fit-to-window, Yekk decodes the
+full image and reuses those pixels for detail views. When the file layout and
+color profile permit it, Yekk builds a smaller image for the fitted view.
+Both sets of pixels share one allocation. On macOS, when the source exceeds
+the renderer's input size, Yekk renders from smaller crops or samples the
+original pixels into the viewport in nearest-neighbor mode.
 
 ## File layout determines decode work
 

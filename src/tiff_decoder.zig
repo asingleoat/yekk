@@ -31,6 +31,7 @@ fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Alloca
     if (measured) timings.?.metadata_ms = (n.now() - started) * 1000;
     if (view) |initial| switch (initial) {
         .detail => |viewport| if (plan.canPage(viewport)) {
+            selected.overview = viewport;
             const paged = (try plan.allocatePages(allocator, selected)).?;
             return try fromPaged(paged, space);
         },
@@ -47,9 +48,6 @@ fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Alloca
     };
     const native_started = if (measured) n.now() else 0;
     const image = try fromDecoded(decoded, space, .libtiff);
-    if (decoded.overview) |overview| {
-        if (wrapOverview(overview, image.native)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction };
-    }
     if (measured) {
         timings.?.native_ms = (n.now() - native_started) * 1000;
         timings.?.total_ms = (n.now() - started) * 1000;
@@ -58,8 +56,8 @@ fn loadImpl(comptime measured: bool, path: []const u8, allocator: std.mem.Alloca
 }
 extern "c" var kCGColorSpaceExtendedLinearSRGB: n.Ref;
 
-fn wrapOverview(overview: shared.Overview, source: n.Ref) ?n.Ref {
-    const color = n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) orelse return null;
+fn wrapOverview(overview: shared.Overview, source: n.Ref, source_space: n.Ref) ?n.Ref {
+    const color = if (overview.source_profile) n.CFRetain(source_space) else n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) orelse return null;
     defer n.CFRelease(color);
     const owner = n.CFRetain(source);
     const provider = n.CGDataProviderCreateWithData(@constCast(owner), overview.pixels.ptr, overview.pixels.len, releaseSource) orelse {
@@ -113,5 +111,8 @@ fn wrap(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bo
         5;
     const bitmap = byte_order | alpha_info;
     image.native = n.CGImageCreate(decoded.width, decoded.height, decoded.bits_per_component, @as(usize, decoded.bits_per_component) * channels, decoded.row_bytes, space, bitmap, provider, null, true, 0) orelse return error.DecodeFailed;
+    if (decoded.overview) |overview| {
+        if (wrapOverview(overview, image.native, space)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction };
+    }
     return image;
 }

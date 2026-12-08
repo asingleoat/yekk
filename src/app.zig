@@ -3660,7 +3660,7 @@ pub fn run(argc: c_int, argv: [*][*:0]const u8) c_int {
             inline for (@import("source").raw_suffixes) |suffix| n.output(1, suffix ++ "\n");
             const formats = n.CGImageSourceCopyTypeIdentifiers();
             defer n.CFRelease(formats);
-            n.output(1, "ImageIO runtime types; primary/first still image only; variants require OS support.\nlibtiff: unsigned chunky RGB16 TIFF, strips/tiles, all eight orientations; other variants use ImageIO.\n");
+            n.output(1, "ImageIO runtime types; primary/first still image only; variants require OS support.\nlibtiff: unsigned 8-bit and 16-bit RGB TIFF with interleaved samples, strips or tiles, and all eight orientations. Other variants use ImageIO.\n");
             var buffer: [512]u8 = undefined;
             var index: isize = 0;
             while (index < n.CFArrayGetCount(formats)) : (index += 1) if (n.CFStringGetCString(n.CFArrayGetValueAtIndex(formats, index), &buffer, buffer.len, 0x08000100) != 0) {

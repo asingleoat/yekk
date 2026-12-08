@@ -232,8 +232,9 @@ fn regionProbe(path: [*:0]const u8, mode: []const u8, workers: usize) !void {
         const reference = try plan.decode(false, allocator, options, null);
         defer reference.deinit();
         for (0..region.height) |row| {
-            const reference_offset = (@as(usize, region.y) + row) * reference.row_bytes + @as(usize, region.x) * 8;
-            const length = @as(usize, region.width) * 8;
+            const pixel_bytes = @as(usize, reference.bits_per_component) / 8 * 4;
+            const reference_offset = (@as(usize, region.y) + row) * reference.row_bytes + @as(usize, region.x) * pixel_bytes;
+            const length = @as(usize, region.width) * pixel_bytes;
             const data = decoded.pixels[row * decoded.row_bytes ..][0..length];
             if (!std.mem.eql(u8, data, reference.pixels[reference_offset..][0..length])) return error.PixelMismatch;
         }

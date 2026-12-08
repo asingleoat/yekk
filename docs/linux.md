@@ -51,8 +51,8 @@ for shared settings and controls.
 
 ## Decoding and display
 
-RGB16 means 16-bit red, green and blue samples. Supported RGB16 TIFFs use the
-shared Zig/libtiff decoder. JPEG XL and camera RAW use libjxl and LibRaw.
+Supported TIFFs with 8-bit or 16-bit RGB samples use the shared Zig/libtiff
+decoder. JPEG XL and camera RAW use libjxl and LibRaw.
 Other formats use libvips.
 RGB and grayscale images keep their ICC color profiles, which describe how to
 interpret their color values. Other profiled color spaces convert to SDR RGB.

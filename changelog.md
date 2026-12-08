@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.9 — 2026-12-08
+
+- Open large 8-bit RGB TIFFs at fit and 100% zoom. Decode only the strips or
+  tiles needed for a detail view and reuse decoded pixels when you pan.
+- Fix black views at wide zoom levels on macOS, including nearest-neighbor fit.
+- Decode supported still WebP images directly with libwebp.
+
 ## 0.2.8 — 2026-12-07
 
 - Fit supported large 16-bit RGB TIFFs faster and reuse the full-resolution

@@ -20,6 +20,7 @@ pub const Overview = struct {
     height: u32,
     row_bytes: usize,
     reduction: Reduction,
+    source_profile: bool = false,
 };
 pub const Decoded = struct {
     overview: ?Overview = null,

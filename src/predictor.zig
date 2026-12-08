@@ -1,16 +1,37 @@
-//! TIFF Predictor 2 for native-order chunky RGB16 rows. No allocation.
+//! TIFF Predictor 2 for native-order chunky RGB rows. No allocation.
 const std = @import("std");
-const V = @Vector(8, u16);
 pub fn rgb16(row: []u16) void {
+    rgb(u16, row);
+}
+pub fn rgb(comptime Sample: type, row: []Sample) void {
+    const lanes = 128 / @bitSizeOf(Sample);
+    const V = @Vector(lanes, Sample);
+    const Indices = @Vector(lanes, i32);
+    const Masks = struct {
+        fn shift(comptime distance: usize) Indices {
+            return comptime blk: {
+                var indices: [lanes]i32 = undefined;
+                for (&indices, 0..) |*index, i| index.* = if (i < distance) -1 else i - distance;
+                break :blk indices;
+            };
+        }
+        const carry = blk: {
+            var indices: [lanes]i32 = undefined;
+            for (&indices, 0..) |*index, i| index.* = lanes - 3 + i % 3;
+            break :blk @as(Indices, indices);
+        };
+    };
     const zero: V = @splat(0);
     var carry: V = zero;
     var i: usize = 0;
-    while (i + 8 <= row.len) : (i += 8) {
-        var value = @as(*align(2) V, @ptrCast(row.ptr + i)).*;
-        value +%= @shuffle(u16, value, zero, @as(@Vector(8, i32), .{ -1, -1, -1, 0, 1, 2, 3, 4 }));
-        value +%= @shuffle(u16, value, zero, @as(@Vector(8, i32), .{ -1, -1, -1, -1, -1, -1, 0, 1 }));
-        value +%= @shuffle(u16, carry, zero, @as(@Vector(8, i32), .{ 5, 6, 7, 5, 6, 7, 5, 6 }));
-        @as(*align(2) V, @ptrCast(row.ptr + i)).* = value;
+    while (i + lanes <= row.len) : (i += lanes) {
+        const block: *align(@alignOf(Sample)) V = @ptrCast(row.ptr + i);
+        var value = block.*;
+        inline for (.{ 3, 6, 12 }) |distance| {
+            if (distance < lanes) value +%= @shuffle(Sample, value, zero, Masks.shift(distance));
+        }
+        value +%= @shuffle(Sample, carry, zero, Masks.carry);
+        block.* = value;
         carry = value;
     }
     while (i < row.len) : (i += 1) if (i >= 3) {

@@ -372,6 +372,7 @@ pub fn loadOpened(prefix_bytes: usize, allocator: std.mem.Allocator, path: [*:0]
             var options: tiff.Options = .{ .workers = workers, .simd_predictor = true, .raw_retirement = !build_options.debug_allocator, .prefix_bytes = owner_offset + @sizeOf(Owner), .row_alignment = 1, .cancel = load_options.cancel };
             if (load_options.tiff_view) |view| switch (view) {
                 .detail => |viewport| if (plan.canPage(viewport)) {
+                    options.overview = viewport;
                     const paged = (try plan.allocatePages(allocator, options)).?;
                     return wrapPixels(paged.decoded, allocator, owner_offset, true, false, paged.pages);
                 },
@@ -418,6 +419,13 @@ fn wrapOverview(overview: tiff.Overview, source: *c.VipsImage) Error!*c.VipsImag
     const resident = c.vips_image_new_from_memory(overview.pixels.ptr, overview.pixels.len, @intCast(overview.width), @intCast(overview.height), 4, c.VIPS_FORMAT_USHORT) orelse return error.OutOfMemory;
     defer t.unref(resident);
     c.g_object_set_data_full(@ptrCast(resident), "yekk-source", c.g_object_ref(source), releaseObject);
+    if (overview.source_profile) {
+        var data: ?*const anyopaque = null;
+        var length: usize = 0;
+        try check(c.vips_image_get_blob(source, c.VIPS_META_ICC_NAME, &data, &length));
+        c.vips_image_set_blob_copy(resident, c.VIPS_META_ICC_NAME, data, length);
+        return iccLinear(resident, true);
+    }
     var rgb: ?*c.VipsImage = null;
     defer t.unref(rgb);
     try check(c.vips_extract_band(resident, &rgb, 0, "n", @as(c_int, 3), @as(?*anyopaque, null)));

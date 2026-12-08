@@ -15,6 +15,8 @@ Download macOS and Linux binaries from [Releases](https://github.com/asingleoat/
 
 ### Large TIFFs
 
+Yekk 0.2.9 supports fit and paged detail views for large 8-bit RGB TIFFs.
+
 Yekk 0.2.8 fits supported 16-bit RGB TIFFs faster. It keeps the
 full-resolution pixels for 100% zoom and panning. The test uses
 57- and 239-megapixel film scans.

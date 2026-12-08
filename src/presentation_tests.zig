@@ -77,7 +77,11 @@ test "software viewport rendering preserves oriented RGB16, alpha and P3 profile
 }
 
 test "paged TIFF viewports match full decoding through pan and fit" {
-    const path = "tests/fixtures/rgb16-tiled-big.tif";
+    try checkPagedViewports("tests/fixtures/rgb16-tiled-big.tif", 1);
+    try checkPagedViewports("tests/fixtures/rgb8-predicted-big.tif", 3);
+}
+
+fn checkPagedViewports(path: []const u8, first_blocks: usize) !void {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();
     var renderer: presentation.Renderer = .{ .software = true };
@@ -107,10 +111,57 @@ test "paged TIFF viewports match full decoding through pan and fit" {
         try rgba8(reference.native(), &expected, 5, 5);
         try rgba8(crop.native(), &actual, 5, 5);
         try std.testing.expectEqualSlices(u8, &expected, &actual);
-        if (step == 0) try std.testing.expectEqual(@as(usize, 1), loaded);
+        if (step == 0) try std.testing.expectEqual(first_blocks, loaded);
         if (step == 2) try std.testing.expectEqual(@as(usize, 0), loaded);
     }
     renderer.clearCaches();
+}
+
+test "large-input TIFF fallback samples the original nearest grid and preserves coverage when filtered" {
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    const image = try decoder.loadWithAllocator("tests/fixtures/rgb8-tiled-profile-big.tif", 0, std.testing.allocator);
+    defer image.destroy();
+    var renderer: presentation.Renderer = .{ .software = true };
+    defer renderer.deinit();
+    var request: presentation.Request = .{
+        .width = 12,
+        .height = 8,
+        .transform = .{ .a = 0.321, .b = 0, .c = 0, .d = 0.321, .tx = 0.4, .ty = 0.2 },
+    };
+    const direct = try renderer.prepare(image, request);
+    defer n.CFRelease(direct.native());
+    renderer.input_limit = .{ .width = 8, .height = 8 };
+
+    const filtered = try renderer.prepare(image, request);
+    defer n.CFRelease(filtered.native());
+    var expected: [12 * 8 * 4]u8 = undefined;
+    var pixels: [12 * 8 * 4]u8 = undefined;
+    try rgba8(direct.native(), &expected, 12, 8);
+    try rgba8(filtered.native(), &pixels, 12, 8);
+    for (1..7) |y| for (1..10) |x| {
+        const at = (y * 12 + x) * 4;
+        try std.testing.expectEqual(@as(u8, 255), pixels[at + 3]);
+        try std.testing.expect(expected[at + 3] > 0);
+    };
+
+    request.nearest = true;
+    const nearest = try renderer.prepare(image, request);
+    defer n.CFRelease(nearest.native());
+    try rgba8(nearest.native(), &pixels, 12, 8);
+    for (0..8) |y| for (0..12) |x| {
+        const sx = (@as(f64, @floatFromInt(x)) + 0.5 - request.transform.tx) / request.transform.a;
+        const sy = (7.5 - @as(f64, @floatFromInt(y)) - request.transform.ty) / request.transform.d;
+        const pixel = pixels[(y * 12 + x) * 4 ..][0..4];
+        if (sx < 0 or sx >= 33 or sy < 0 or sy >= 21) {
+            try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixel);
+            continue;
+        }
+        const col: usize = @intFromFloat(sx);
+        const row = 20 - @as(usize, @intFromFloat(sy));
+        const rgb = [4]u8{ @truncate(11 * col + 7 * row + 200), @truncate(3 * col + 17 * row + 119), @truncate(19 * col + 13 * row), 255 };
+        for (pixel, rgb) |value, target| try std.testing.expect(@abs(@as(i16, value) - target) <= 1);
+    };
 }
 
 fn comparePngEdges(software: bool) !void {

@@ -285,6 +285,7 @@ fn prepareImpl(image: *Image, view: View, overlay: [:0]const u8, checker: bool, 
             full;
         const loaded = try image_api.fillTiffPages(pages, region, load_options);
         if (blocks) |count| count.* = loaded;
+        if (view.scale < 1 and !view.nearest) try pages.prepareOverview(pages.max_workers, load_options.cancel);
         if (!std.meta.eql(region, full)) {
             var cropped: Image = .{ .bits = image.bits, .width = region.width, .height = region.height, .opaque_source = image.opaque_source };
             try check(c.vips_extract_area(image.image, &cropped.image, @as(c_int, @intCast(region.x)), @as(c_int, @intCast(region.y)), @as(c_int, @intCast(region.width)), @as(c_int, @intCast(region.height)), @as(?*anyopaque, null)));

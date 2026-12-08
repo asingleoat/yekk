@@ -29,7 +29,7 @@ changes to external state. Platform adapters then read files, update windows or 
 | `session_input.zig` | Configuration, key files and image-list files |
 | `hooks.zig`, `hook_execution.zig`, `commands.zig` | Command substitution and child-process execution |
 | `cache.zig`, `sessions.zig`, `memory.zig` | Cache policy, window sessions and allocation counters |
-| `tiff_pixels.zig` | Shared RGB16 TIFF decoding and SIMD prediction |
+| `tiff_pixels.zig` | Shared RGB TIFF decoding and SIMD prediction |
 | `png.zig`, `pnm.zig` | Shared PNG and Netpbm decoding |
 | `jpeg.zig`, `jpeg_entropy.zig` | Shared JPEG storage, metadata, Huffman decoding and libjpeg-turbo adapter |
 | `jxl_pixels.zig` | Shared libjxl adapter |
@@ -90,9 +90,11 @@ Worker cancellation and cleanup finish before its window slot becomes available 
 
 Supported source pixels keep 8/16-bit precision and ICC color profiles.
 An ICC profile describes how to interpret the image's color values.
-The shared RGB16 TIFF decoder uses libtiff. Shared Zig code decodes PBM, PGM
-and PPM. Both platforms use libjxl for JPEG XL and LibRaw for camera RAW. Linux uses SDL for BMP. Other variants use
-ImageIO on macOS or enabled libvips codecs on Linux. See [image input checks](input-safety.md).
+The shared TIFF decoder uses libtiff for 8-bit and 16-bit RGB samples.
+Shared Zig code decodes PBM, PGM and PPM. Both platforms use libjxl for
+JPEG XL and LibRaw for camera RAW.
+Linux uses SDL for BMP. Other variants use ImageIO on macOS or enabled
+libvips codecs on Linux. See [image input checks](input-safety.md).
 
 Display output is standard dynamic range (SDR). Floating-point calculations
 support filtering and color conversion. HDR and clipboard operations are outside scope.
