@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.11 — 2026-12-08
+
+- Keyboard and menu zoom now include exact stops at 50%, 100%, 200%, and
+  other powers of two, at any window size. The regular zoom steps still apply.
+- Keep pixels sharp above 100% zoom with nearest-neighbor scaling.
+
 ## 0.2.10 — 2026-12-08
 
 - Fit and pan large images faster on macOS. At 100% zoom, integer-aligned
