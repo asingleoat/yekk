@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.10 — 2026-12-08
 
 - Fit and pan large images faster on macOS. At 100% zoom, integer-aligned
   views keep the original pixel samples.
+- On Apple Silicon, preparing a fit view of a decoded 3.2-gigapixel TIFF took
+  8.3 ms, down from 102.9 ms in v0.2.9. Preparing a new 100% view from pixels
+  already in memory took 0.30 ms, down from 5.10 ms.
 
 ## 0.2.9 — 2026-12-08
 

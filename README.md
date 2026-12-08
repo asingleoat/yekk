@@ -13,6 +13,9 @@ Download macOS and Linux binaries from [Releases](https://github.com/asingleoat/
 
 ## Performance
 
+Yekk 0.2.10 prepares fit and 100% views faster on macOS. See the
+[viewport benchmark](docs/performance.md#macos).
+
 ### Large TIFFs
 
 Yekk 0.2.9 supports fit and paged detail views for large 8-bit RGB TIFFs.
