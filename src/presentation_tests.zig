@@ -164,6 +164,22 @@ test "large-input TIFF fallback samples the original nearest grid and preserves 
     };
 }
 
+test "experimental TIFF sampler returns pixels without initializing Core Image" {
+    const image = try decoder.loadWithAllocator("tests/fixtures/rgb8-predicted-big.tif", 0, std.testing.allocator);
+    defer image.destroy();
+    var renderer: presentation.Renderer = .{ .viewport_sampler = true };
+    defer renderer.deinit();
+    const request: presentation.Request = .{ .width = 13, .height = 10, .transform = .{ .a = 0.5, .b = 0, .c = 0, .d = 0.5, .ty = -0.5 } };
+    const surface = try renderer.prepare(image, request);
+    defer n.CFRelease(surface.native());
+    try std.testing.expectEqual(@as(isize, 0), renderer.once);
+    try std.testing.expectEqual(@as(usize, 16), n.CGImageGetBitsPerComponent(surface.native()));
+    var pixels: [13 * 10 * 4]u8 = undefined;
+    try rgba8(surface.native(), &pixels, 13, 10);
+    for (pixels[3..], 0..) |alpha, i| if (i % 4 == 0) try std.testing.expectEqual(@as(u8, 255), alpha);
+    try std.testing.expect(pixels[0] > 0 and pixels[1] > 0 and pixels[2] > 0);
+}
+
 fn comparePngEdges(software: bool) !void {
     const pool = objc.AutoreleasePool.init();
     defer pool.deinit();

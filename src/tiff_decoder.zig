@@ -95,6 +95,7 @@ fn wrap(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bo
     const image: *model.Image = @ptrCast(decoded.slab.ptr);
     image.* = .{ .allocator = decoded.allocator, .native = undefined, .source_width = decoded.width, .source_height = decoded.height, .width = decoded.width, .height = decoded.height, .decoded_bytes = decoded.pixels.len, .pixel_offset = @intFromPtr(decoded.pixels.ptr) - @intFromPtr(decoded.slab.ptr), .bits_per_component = decoded.bits_per_component, .backend = backend, .raw_retirement = decoded.raw_retirement, .slab = decoded.slab };
     image.tiff_pages = pages;
+    image.tiff_srgb = backend == .libtiff and decoded.profile.len == 0;
     if (pages == null) image.scratch_reclaimable_bytes = decoded.reclaimScratch();
     const provider = n.CGDataProviderCreateWithData(image, decoded.pixels.ptr, decoded.pixels.len, model.Image.releasePixels) orelse return error.OutOfMemory;
     provider_owns = true;
@@ -112,7 +113,7 @@ fn wrap(decoded: shared.Decoded, space: n.Ref, backend: model.Backend, alpha: bo
     const bitmap = byte_order | alpha_info;
     image.native = n.CGImageCreate(decoded.width, decoded.height, decoded.bits_per_component, @as(usize, decoded.bits_per_component) * channels, decoded.row_bytes, space, bitmap, provider, null, true, 0) orelse return error.DecodeFailed;
     if (decoded.overview) |overview| {
-        if (wrapOverview(overview, image.native, space)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction };
+        if (wrapOverview(overview, image.native, space)) |native| image.tiff_overview = .{ .image = native, .reduction = overview.reduction, .pixels = overview.pixels };
     }
     return image;
 }

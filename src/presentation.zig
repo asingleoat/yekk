@@ -6,6 +6,7 @@ const n = @import("platform/native.zig");
 const Image = @import("image.zig").Image;
 const tiff = @import("tiff_pixels");
 const Extent = @import("raster").Extent;
+const sampling = @import("viewport_sampling.zig");
 const O = objc.Object;
 extern "c" var kCIFormatRGBAh: c_int;
 extern "c" var kCIFormatRGBAf: c_int;
@@ -140,12 +141,90 @@ fn filteredTiffViewport(image: *Image, request: Request, region: tiff.Region, co
     return n.CGBitmapContextCreateImage(context) orelse error.RenderFailed;
 }
 
+fn prepareTiffRegion(image: *Image, region: tiff.Region, decode: Decode, needs_overview: bool) !void {
+    const pages = image.tiff_pages orelse return;
+    const missing = try pages.missing(region);
+    if (missing > 0) {
+        const available = n.availableMemory();
+        if (available != 0 and pages.memoryNeeded(missing, decode.workers) > available) return error.OutOfMemory;
+        const loaded = try pages.fill(region, decode.workers, decode.cancel);
+        if (decode.blocks) |count| count.* = loaded;
+    }
+    if (needs_overview) try pages.prepareOverview(decode.workers, decode.cancel);
+}
+
+fn prepareSampledTiff(image: *Image, request: Request, decode: Decode, axis_aligned: bool) !Surface {
+    const t = request.transform;
+    const extent: Extent = .{ .width = image.width, .height = image.height };
+    const full = tiff.Region.full(extent);
+    const origin_y = @as(f64, @floatFromInt(request.height)) - t.ty - t.d * @as(f64, @floatFromInt(extent.height));
+    const overview = if (image.tiff_overview) |candidate| select: {
+        const factor: f64 = @floatFromInt(candidate.reduction.factor());
+        if (request.nearest or t.a * factor > 1) break :select null;
+        break :select candidate;
+    } else null;
+    const region = if (axis_aligned and overview == null)
+        tiff.Region.coveringView(extent, .{ .width = request.width, .height = request.height }, t.tx, origin_y, t.a) orelse full
+    else
+        full;
+    try prepareTiffRegion(image, region, decode, overview != null);
+    const native = if (request.nearest)
+        try nearestTiffViewport(image, request, decode.cancel)
+    else
+        try sampleTiff(image, request, origin_y, overview != null, decode.cancel);
+    return .{ .request = request, .storage = .{ .bitmap = native } };
+}
+
+fn sampleTiff(image: *Image, request: Request, origin_y: f64, use_overview: bool, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    const stride = @as(usize, request.width) * @sizeOf([4]u16);
+    const pixels = try std.heap.c_allocator.alignedAlloc(u8, .of(u16), stride * request.height);
+    var owned = true;
+    errdefer if (owned) std.heap.c_allocator.free(pixels);
+    const factor: f64 = if (use_overview) @floatFromInt(image.tiff_overview.?.reduction.factor()) else 1;
+    const source: sampling.Source = if (use_overview) .{
+        .pixels = image.tiff_overview.?.pixels,
+        .width = n.CGImageGetWidth(image.tiff_overview.?.image),
+        .height = n.CGImageGetHeight(image.tiff_overview.?.image),
+        .row_bytes = n.CGImageGetBytesPerRow(image.tiff_overview.?.image),
+        .format = .linear16,
+        .content = .{
+            .width = @as(f64, @floatFromInt(image.width)) / factor,
+            .height = @as(f64, @floatFromInt(image.height)) / factor,
+        },
+    } else .{
+        .pixels = (image.slab orelse return error.RenderFailed)[image.pixel_offset..][0..image.decoded_bytes],
+        .width = image.width,
+        .height = image.height,
+        .row_bytes = n.CGImageGetBytesPerRow(image.native),
+        .format = .srgb8,
+    };
+    try sampling.render(source, .{
+        .width = request.width,
+        .height = request.height,
+        .scale = request.transform.a * factor,
+        .origin_x = request.transform.tx,
+        .origin_y = origin_y,
+    }, std.mem.bytesAsSlice([4]u16, pixels), cancel);
+    const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
+    owned = false;
+    defer n.CFRelease(provider);
+    const color = n.CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) orelse return error.OutOfMemory;
+    defer n.CFRelease(color);
+    return n.CGImageCreate(request.width, request.height, 16, 64, stride, color, 0x1001, provider, null, false, 0) orelse error.RenderFailed;
+}
+
+pub fn samplerRequested() bool {
+    const value = @import("system").getenv("YEKK_VIEWPORT_SAMPLER") orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}
+
 pub const Renderer = struct {
     once: isize = 0,
     context: O = .{ .value = null },
     color: ?n.Ref = null,
     surface_color: ?n.Ref = null,
     software: bool = false,
+    viewport_sampler: bool = false,
     input_limit: n.Size = .{ .width = 0, .height = 0 },
     device_budget_bytes: u64 = 0,
     shared_frames: std.atomic.Value(usize) = .init(0),
@@ -203,12 +282,17 @@ pub const Renderer = struct {
     }
     pub fn prepareScheduled(self: *Renderer, image: *Image, request: Request, decode: Decode) !Surface {
         if (request.width == 0 or request.height == 0 or request.width > 16384 or request.height > 16384) return error.InvalidViewport;
+        const t = request.transform;
+        const axis_aligned = t.a == t.d and t.b == 0 and t.c == 0 and t.a > 0 and std.math.isFinite(t.a);
+        if (self.viewport_sampler and image.backend == .libtiff and
+            (request.nearest or (image.tiff_srgb and image.bits_per_component == 8 and axis_aligned)))
+            return prepareSampledTiff(image, request, decode, axis_aligned);
+
         dispatch_once_f(&self.once, self, initialize);
         if (self.context.value == null) return error.RendererUnavailable;
-        var transform = request.transform;
+        var transform = t;
         var crop: ?n.Ref = null;
         defer if (crop) |value| n.CFRelease(value);
-        const axis_aligned = transform.a == transform.d and transform.b == 0 and transform.c == 0 and transform.a > 0;
         const overview = if (image.tiff_overview) |value| select: {
             const factor: f64 = @floatFromInt(value.reduction.factor());
             break :select if (axis_aligned and !request.nearest and transform.a * factor <= 1 and
@@ -221,16 +305,7 @@ pub const Renderer = struct {
                 tiff.Region.coveringView(extent, .{ .width = request.width, .height = request.height }, transform.tx, @as(f64, @floatFromInt(request.height)) - transform.ty - transform.d * @as(f64, @floatFromInt(extent.height)), transform.a) orelse full
             else
                 full;
-            if (image.tiff_pages) |pages| {
-                const missing = try pages.missing(region);
-                if (missing > 0) {
-                    const available = n.availableMemory();
-                    if (available != 0 and pages.memoryNeeded(missing, decode.workers) > available) return error.OutOfMemory;
-                    const loaded = try pages.fill(region, decode.workers, decode.cancel);
-                    if (decode.blocks) |count| count.* = loaded;
-                }
-                if (overview != null) try pages.prepareOverview(decode.workers, decode.cancel);
-            }
+            try prepareTiffRegion(image, region, decode, overview != null);
             if (overview == null and !self.acceptsInput(region.width, region.height)) {
                 const native = if (request.nearest)
                     try nearestTiffViewport(image, request, decode.cancel)

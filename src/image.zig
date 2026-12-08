@@ -55,7 +55,8 @@ pub const Image = struct {
     raw_retirement: bool = false,
     scratch_reclaimable_bytes: usize = 0,
     tiff_pages: ?*@import("tiff_pixels").Pages = null,
-    tiff_overview: ?struct { image: n.Ref, reduction: @import("tiff_pixels").Reduction } = null,
+    tiff_srgb: bool = false,
+    tiff_overview: ?struct { image: n.Ref, reduction: @import("tiff_pixels").Reduction, pixels: []const u8 } = null,
     // A single worker at a time owns ci_source. In the application, only the
     // main queue reads/writes the completed surface cache; jobs own their outputs.
     ci_source: ?n.Ref = null,

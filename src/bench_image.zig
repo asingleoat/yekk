@@ -160,10 +160,15 @@ fn run(argc: c_int, argv: [*][*:0]const u8) !void {
         if (c.clock_getres(c.CLOCK_MONOTONIC, &resolution) != 0) return error.ClockUnavailable;
         output("{{\"mode\":\"clock\",\"resolution_ms\":{d:.9}}}\n", .{@as(f64, @floatFromInt(resolution.tv_sec)) * 1000 + @as(f64, @floatFromInt(resolution.tv_nsec)) / 1e6});
         const load_started = n.now();
-        const image = try decoder.loadWithLimits(std.mem.span(argv[2]), 0, std.heap.c_allocator, .{ .tiff_workers = options.workers, .raw_retirement = true });
+        const tiff_view: ?@import("tiff_pixels").InitialView = if (c.getenv("YEKK_BENCH_TIFF_OVERVIEW") != null and !nearest)
+            .{ .overview = .{ .width = width, .height = height } }
+        else
+            null;
+        const image = try decoder.loadWithLimits(std.mem.span(argv[2]), 0, std.heap.c_allocator, .{ .tiff_workers = options.workers, .tiff_view = tiff_view, .raw_retirement = true });
         defer image.destroy();
         output("{{\"mode\":\"load\",\"wall_ms\":{d:.3}}}\n", .{(n.now() - load_started) * 1000});
-        var renderer: @import("presentation.zig").Renderer = .{};
+        const presentation = @import("presentation.zig");
+        var renderer: presentation.Renderer = .{ .viewport_sampler = presentation.samplerRequested() };
         defer renderer.deinit();
         const fit = @min(@as(f64, @floatFromInt(width)) / @as(f64, @floatFromInt(image.width)), @as(f64, @floatFromInt(height)) / @as(f64, @floatFromInt(image.height)));
         for (0..iterations) |step| {

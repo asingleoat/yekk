@@ -3614,7 +3614,7 @@ pub fn run(argc: c_int, argv: [*][*:0]const u8) c_int {
     root = @ptrCast(@alignCast(allocation));
     control = &root.control;
     control.* = .{};
-    root.renderer = .{};
+    root.renderer = .{ .viewport_sampler = presentation.samplerRequested() };
     defer if (memory.debug_enabled) memory.allocator().destroy(root) else memory.allocator().rawFree(@as([*]u8, @ptrCast(root))[0..@sizeOf(Root)], .of(Root), @returnAddress());
     defer root.renderer.deinit();
     defer contact_sheet.removeTemporarySheets();

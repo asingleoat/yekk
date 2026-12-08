@@ -67,3 +67,28 @@ or the window system still uses it. See [rendering techniques](performance.md#vi
 
 Native calls can still incur driver or compositor delays.
 See [validation](validation.md) for color, lifetime and timing checks.
+
+## Experimental viewport sampler
+
+Set `YEKK_VIEWPORT_SAMPLER=1` to test a macOS TIFF viewport renderer that
+does not use Core Image. Nearest-neighbor sampling uses the original pixels and
+keeps the embedded ICC profile. Filtered sampling supports axis-aligned views
+of untagged 8-bit RGB TIFFs. It uses a box filter for reduction and bilinear
+interpolation for magnification, in linear light. A compatible overview can
+supply the source pixels for reduction. Unsupported views use the usual renderer.
+
+Use `YEKK_BENCH_TIFF_OVERVIEW=1` to enable fitted TIFF overviews in the macOS
+viewport benchmark. Use the same setting for both renderers when comparing them.
+
+On Apple Silicon, both renderers used the same overview for an 800 × 600
+viewport. The table gives the shortest preparation time in milliseconds.
+The benchmark excludes file decoding and screen presentation.
+
+| TIFF dimensions | Runs per renderer | Fit, Core Image | Fit, sampler | 100% pan, Core Image | 100% pan, sampler |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4096 × 4096 | 12 | 31.04 | 12.31 | 1.81 | 0.75 |
+| 55,320 × 57,844 | 3 | 102.92 | 86.56 | 4.82 | 0.77 |
+
+A pan in this test prepares a new viewport from pixels already in memory.
+At fit, the mean difference between the two outputs was less than one
+8-bit code value per color channel in fully opaque pixels.
