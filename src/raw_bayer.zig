@@ -52,50 +52,67 @@ pub const Layout = struct {
         const w = layout.width;
         const h = layout.height;
         for (0..h / 2) |row_pair| {
-            inline for (0..2) |row_phase| {
-                const y = 2 * row_pair + row_phase;
-                const row = mosaic[y * w ..][0..w];
-                const above = mosaic[(if (y == 0) 1 else y - 1) * w ..][0..w];
-                const below = mosaic[(if (y + 1 == h) h - 2 else y + 1) * w ..][0..w];
-                const dy = if (mirror_y) h - 1 - y else y;
-                for (0..w / 2) |column_pair| {
-                    inline for (0..2) |column_phase| {
-                        const x = 2 * column_pair + column_phase;
-                        const left = if (x == 0) 1 else x - 1;
-                        const right = if (x + 1 == w) w - 2 else x + 1;
+            const y = 2 * row_pair;
+            const rows = [_][]const u16{
+                mosaic[(if (y == 0) 1 else y - 1) * w ..][0..w],
+                mosaic[y * w ..][0..w],
+                mosaic[(y + 1) * w ..][0..w],
+                mosaic[(if (y + 2 == h) y else y + 2) * w ..][0..w],
+            };
+            var middle = layout.readColumn(rows, 0, 0, scale);
+            var east = layout.readColumn(rows, 1, 1, scale);
+            // Outside the active area, use the nearest column of the
+            // same Bayer phase. The samples slide with the output pair.
+            var west = east;
+            for (0..w / 2) |column_pair| {
+                inline for (0..2) |column_phase| {
+                    const x = 2 * column_pair + column_phase;
+                    const dx = if (mirror_x) w - 1 - x else x;
+                    inline for (0..2) |row_phase| {
                         const phase = 2 * row_phase + column_phase;
-
-                        // A Bayer site's axial neighbors have fixed color
-                        // phases. Only red and blue also need diagonals.
-                        const center = layout.read(row[x], phase, scale);
-                        const top = layout.read(above[x], phase ^ 2, scale);
-                        const bottom = layout.read(below[x], phase ^ 2, scale);
-                        const west = layout.read(row[left], phase ^ 1, scale);
-                        const east = layout.read(row[right], phase ^ 1, scale);
-                        var valid = center.valid and top.valid and bottom.valid and west.valid and east.valid;
+                        const center = middle[row_phase + 1];
+                        const top = middle[row_phase];
+                        const bottom = middle[row_phase + 2];
+                        const left = west[row_phase + 1];
+                        const right = east[row_phase + 1];
+                        var valid = center.valid and top.valid and bottom.valid and left.valid and right.valid;
                         var pixel: [4]u16 = undefined;
                         pixel[layout.channels[phase]] = roundToEven(center.value);
                         if ((row_phase == column_phase) == first_green) {
                             pixel[layout.channels[phase ^ 2]] = roundToEven((top.value + bottom.value) * 0.5);
-                            pixel[layout.channels[phase ^ 1]] = roundToEven((west.value + east.value) * 0.5);
+                            pixel[layout.channels[phase ^ 1]] = roundToEven((left.value + right.value) * 0.5);
                         } else {
-                            const nw = layout.read(above[left], phase ^ 3, scale);
-                            const ne = layout.read(above[right], phase ^ 3, scale);
-                            const sw = layout.read(below[left], phase ^ 3, scale);
-                            const se = layout.read(below[right], phase ^ 3, scale);
+                            const nw = west[row_phase];
+                            const ne = east[row_phase];
+                            const sw = west[row_phase + 2];
+                            const se = east[row_phase + 2];
                             valid = valid and nw.valid and ne.valid and sw.valid and se.valid;
                             // Preserve accumulation order at half-code ties.
-                            pixel[1] = roundToEven((((top.value + west.value) + east.value) + bottom.value) * 0.25);
+                            pixel[1] = roundToEven((((top.value + left.value) + right.value) + bottom.value) * 0.25);
                             pixel[layout.channels[phase ^ 3]] = roundToEven((((nw.value + ne.value) + sw.value) + se.value) * 0.25);
                         }
                         pixel[3] = if (valid) 65535 else 0;
-                        const dx = if (mirror_x) w - 1 - x else x;
+
+                        const row = y + row_phase;
+                        const dy = if (mirror_y) h - 1 - row else row;
                         const dest = if (transpose) dx * h + dy else dy * w + dx;
                         rgba[dest] = pixel;
                     }
+                    west = middle;
+                    middle = east;
+                    east = if (x + 2 < w) layout.readColumn(rows, x + 2, column_phase, scale) else west;
                 }
             }
         }
+    }
+
+    inline fn readColumn(layout: Layout, rows: [4][]const u16, x: usize, comptime column_phase: usize, scale: f32) [4]Sample {
+        var column: [4]Sample = undefined;
+        inline for (0..4) |row| {
+            const phase = 2 * ((row + 1) % 2) + column_phase;
+            column[row] = layout.read(rows[row][x], phase, scale);
+        }
+        return column;
     }
 
     const Sample = struct { value: f32, valid: bool };
