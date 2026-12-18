@@ -68,11 +68,18 @@ pub fn writeRgba16Header(header: []u8, width: u32, height: u32, rows: u32, strip
 
 /// In-place TIFF horizontal differencing, restarting at every scanline.
 pub fn predictRgba16(pixels: [][4]u16, width: usize) void {
-    var i = pixels.len;
-    while (i > 0) {
-        i -= 1;
-        if (i % width == 0) continue;
-        inline for (0..4) |channel| pixels[i][channel] -%= pixels[i - 1][channel];
+    if (pixels.len == 0) return;
+    std.debug.assert(width != 0);
+    var start: usize = 0;
+    while (start < pixels.len) {
+        const row = pixels[start..][0..@min(width, pixels.len - start)];
+        var i = row.len - 1;
+        while (i != 0) : (i -= 1) {
+            const current: @Vector(4, u16) = row[i];
+            const previous: @Vector(4, u16) = row[i - 1];
+            row[i] = current -% previous;
+        }
+        start += row.len;
     }
 }
 
