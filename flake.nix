@@ -56,11 +56,16 @@
       resvgFor = pkgs: pkgs.resvg.overrideAttrs (old: {
         patches = (old.patches or []) ++ [ ./packaging/resvg-local.patch ];
       });
-      darwinLibraries = system: import ./packaging/darwin-libraries.nix {
+      darwinLibraries = system: let
+        resvg = resvgFor (pkgsFor system);
+      in import ./packaging/darwin-libraries.nix {
         pkgs = pkgsFor system;
         zigObjc = zig-objc;
         nixpkgsSource = nixpkgsFor system;
-        resvg = resvgFor (pkgsFor system);
+        # The Intel pin still lists MPL-2.0 for the dual-licensed 0.47.0 source.
+        resvg = if resvg.version == "0.47.0" then resvg // {
+          meta = resvg.meta // { license = "Apache-2.0 OR MIT"; };
+        } else resvg;
         zig = zigFor system;
       };
       linuxLibraries = system: let pkgs = pkgsFor system; in import ./packaging/linux-libraries.nix {
