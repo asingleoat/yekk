@@ -24,9 +24,9 @@ fn compareIdentity(path: []const u8, p3: bool) !void {
         if (p3) {
             const color = n.CGColorSpaceCreateWithName(n.kCGColorSpaceDisplayP3).?;
             defer n.CFRelease(color);
-            const tagged = n.CGImageCreateCopyWithColorSpace(image.native, color).?;
-            n.CFRelease(image.native);
-            image.native = tagged;
+            const tagged = n.CGImageCreateCopyWithColorSpace(image.raster(), color).?;
+            n.CFRelease(image.raster());
+            image.backing = .{ .raster = tagged };
             image.packed_color = null;
         }
         const request: presentation.Request = .{ .width = image.width, .height = image.height, .transform = .{ .a = 1, .b = 0, .c = 0, .d = 1 } };
@@ -38,7 +38,7 @@ fn compareIdentity(path: []const u8, p3: bool) !void {
         var before: [2048]u8 = undefined;
         var after: [2048]u8 = undefined;
         const count = @as(usize, image.width) * image.height * 4;
-        try rgba8(image.native, before[0..count], image.width, image.height);
+        try rgba8(image.raster(), before[0..count], image.width, image.height);
         try rgba8(surface, after[0..count], image.width, image.height);
         for (before[0..count], after[0..count]) |a, b| try std.testing.expect(@abs(@as(i16, a) - @as(i16, b)) <= 1);
         try std.testing.expectEqual(@as(usize, 1), counted.alloc_index);
@@ -82,7 +82,7 @@ fn checkPagedViewports(path: []const u8, first_blocks: usize) !void {
     var plan = (try @import("tiff_pixels").Plan.open(path)).?;
     defer plan.deinit();
     const paged = (try plan.allocatePages(std.testing.allocator, .{ .prefix_bytes = @sizeOf(decoder.Image) })).?;
-    const image = try @import("tiff_decoder.zig").fromPaged(paged, n.CGImageGetColorSpace(full.native).?);
+    const image = try @import("tiff_decoder.zig").fromPaged(paged, n.CGImageGetColorSpace(full.raster()).?);
     defer image.destroy();
     const first: presentation.Request = .{ .width = 5, .height = 5, .transform = .{ .a = 1, .b = 0, .c = 0, .d = 1, .tx = -6, .ty = -11 } };
     var pan = first;
@@ -200,7 +200,7 @@ test "nearest viewport rendering duplicates pixels without another source alloca
         const rendered = try renderer.render(image, .{ .width = 6, .height = 4, .transform = .{ .a = zoom.scale, .b = 0, .c = 0, .d = zoom.scale }, .nearest = zoom.useNearest(false) }, .interaction);
         var reference: [24]u8 = undefined;
         var pixels: [96]u8 = undefined;
-        try rgba8(image.native, &reference, 3, 2);
+        try rgba8(image.raster(), &reference, 3, 2);
         try rgba8(rendered, &pixels, 6, 4);
         for (0..4) |y| for (0..6) |x| for (0..4) |channel| {
             const a = reference[((y / 2) * 3 + x / 2) * 4 + channel];
@@ -317,10 +317,10 @@ test "export applies each rotation and mirror to the source pixels" {
     const source = try decoder.loadWithAllocator("tests/fixtures/alpha.content", 0, std.testing.allocator);
     defer source.destroy();
     var input: [24]u8 = undefined;
-    try rgba8(source.native, &input, 3, 2);
+    try rgba8(source.raster(), &input, 3, 2);
     const turns: [4]@import("source").Orientation = .{ .identity, .clockwise, .half_turn, .counterclockwise };
     for (turns, 0..) |orientation, rotation| for (0..4) |mirror| {
-        const image = try presentation.copyOriented(source.native, @intCast(rotation), @intCast(mirror), null);
+        const image = try presentation.copyOriented(source.raster(), @intCast(rotation), @intCast(mirror), null);
         defer n.CFRelease(image);
         const width: usize = if (orientation.swapsAxes()) 2 else 3;
         const height = 6 / width;
@@ -343,9 +343,9 @@ test "profiled RGB uses its own primaries during linear sampling" {
     defer n.CFRelease(color);
     const source = try decoder.loadWithAllocator("tests/fixtures/rgb16-orientation1.tif", 0, std.testing.allocator);
     defer source.destroy();
-    const tagged = n.CGImageCreateCopyWithColorSpace(source.native, color).?;
-    n.CFRelease(source.native);
-    source.native = tagged;
+    const tagged = n.CGImageCreateCopyWithColorSpace(source.raster(), color).?;
+    n.CFRelease(source.raster());
+    source.backing = .{ .raster = tagged };
     source.packed_color = model.PackedColor.classify(color, true);
     try std.testing.expectEqual(model.PackedColor.display_p3, source.packed_color.?);
     const renderer = try presentation.Renderer.init();
@@ -359,7 +359,7 @@ test "profiled RGB uses its own primaries during linear sampling" {
 test "rotated grayscale export keeps 16-bit samples" {
     const source = try decoder.loadWithAllocator("tests/fixtures/gray16.png", 0, std.testing.allocator);
     defer source.destroy();
-    const image = try presentation.copyOriented(source.native, 1, 0, null);
+    const image = try presentation.copyOriented(source.raster(), 1, 0, null);
     defer n.CFRelease(image);
     try std.testing.expectEqual(@as(usize, 16), n.CGImageGetBitsPerComponent(image));
     try std.testing.expectEqual(source.height, n.CGImageGetWidth(image));

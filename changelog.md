@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.12 — 2026-12-20
+
+- Open static SVG and SVGZ files on macOS and Linux. Text uses installed fonts.
+- Zoom and pan SVGs at the current display resolution. Yekk caches the parsed
+  file and the fitted view.
+
 ## 0.2.11 — 2026-12-08
 
 - Keyboard and menu zoom now include exact stops at 50%, 100%, 200%, and

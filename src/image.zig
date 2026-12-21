@@ -1,6 +1,6 @@
 const std = @import("std");
 const n = @import("platform/native.zig");
-pub const Backend = enum { image_io, libtiff, pnm, png, jpeg, webp, jxl, raw };
+pub const Backend = enum { image_io, libtiff, pnm, png, jpeg, webp, jxl, raw, svg };
 pub const Failure = error{ OutOfMemory, UnreadableImage, InvalidDimensions, SizeOverflow, DecodeFailed, IncompleteImage, SourceChanged, Cancelled };
 // Scheduling options impose no application RAM quota.
 pub const Limits = struct { tiff_workers: usize = 0, tiff_view: ?@import("tiff_pixels").InitialView = null, simd_predictor: bool = true, raw_retirement: bool = false, cancel: ?*const std.atomic.Value(bool) = null };
@@ -50,7 +50,7 @@ pub const PackedColor = enum {
 pub const Image = struct {
     references: std.atomic.Value(u32) = .init(1),
     allocator: std.mem.Allocator,
-    native: n.Ref,
+    backing: union(enum) { raster: n.Ref, svg: @import("svg").Document },
     source_width: u32,
     source_height: u32,
     width: u32,
@@ -73,6 +73,10 @@ pub const Image = struct {
     // For the owned-buffer backend, the provider owns this same allocation.
     // The image record, pixels, and reusable codec block scratch share one slab.
     slab: ?[]align(64) u8 = null,
+    pub fn raster(self: *const Image) n.Ref {
+        return self.backing.raster;
+    }
+
     pub fn accountedBytes(self: *const Image) usize {
         return if (self.slab) |slab| slab.len - self.scratch_reclaimable_bytes else self.decoded_bytes + @sizeOf(Image);
     }
@@ -122,11 +126,14 @@ pub const Image = struct {
         if (self.references.fetchSub(1, .acq_rel) != 1) return;
         const owned_backing = self.slab != null;
         const allocator = self.allocator;
-        const native = self.native;
+        const backing = self.backing;
         if (self.interaction) |surface| n.CFRelease(surface.native());
         if (self.overview) |surface| n.CFRelease(surface.native());
         if (self.tiff_overview) |reduced| n.CFRelease(reduced.image);
-        n.CFRelease(native);
+        switch (backing) {
+            .raster => |native| n.CFRelease(native),
+            .svg => |document| document.deinit(),
+        }
         // A provider-backed image can outlive the application's wrapper refs
         // inside Core Animation. Its final provider callback frees the slab.
         if (!owned_backing) allocator.destroy(self);

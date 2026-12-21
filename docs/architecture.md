@@ -31,6 +31,7 @@ changes to external state. Platform adapters then read files, update windows or 
 | `cache.zig`, `sessions.zig`, `memory.zig` | Cache policy, window sessions and allocation counters |
 | `tiff_pixels.zig` | Shared RGB TIFF decoding and SIMD prediction |
 | `png.zig`, `pnm.zig` | Shared PNG and Netpbm decoding |
+| `svg.zig` | Shared SVG and SVGZ parsing and viewport rendering with resvg |
 | `jpeg.zig`, `jpeg_entropy.zig` | Shared JPEG storage, metadata, Huffman decoding and libjpeg-turbo adapter |
 | `jxl_pixels.zig` | Shared libjxl adapter |
 | `raw_pixels.zig` | Shared LibRaw adapter for camera sensor data |

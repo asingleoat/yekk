@@ -490,7 +490,9 @@ const SheetBackend = struct {
         const c = native.types.c;
         var reduced: ?*c.VipsImage = null;
         defer native.types.unref(reduced);
-        if (c.vips_thumbnail_image(image.pixels.image, &reduced, @as(c_int, @intCast(out.width)), "height", @as(c_int, @intCast(out.height)), "size", @as(c_int, c.VIPS_SIZE_FORCE), @as(?*anyopaque, null)) != 0) return error.RenderFailed;
+        const raster = try native.image.rasterize(&image.pixels, out.width, out.height, null);
+        defer native.types.unref(raster);
+        if (c.vips_thumbnail_image(raster, &reduced, @as(c_int, @intCast(out.width)), "height", @as(c_int, @intCast(out.height)), "size", @as(c_int, c.VIPS_SIZE_FORCE), @as(?*anyopaque, null)) != 0) return error.RenderFailed;
         var cast: ?*c.VipsImage = null;
         defer native.types.unref(cast);
         if (c.vips_cast(reduced, &cast, c.VIPS_FORMAT_UCHAR, "shift", @as(c_int, 1), @as(?*anyopaque, null)) != 0) return error.RenderFailed;
@@ -826,6 +828,7 @@ fn decodeWorker(state: *State) void {
                 const known = state.entries[id].prefetch_estimate;
                 state.lock.unlock();
                 const estimate = known orelse estimate: {
+                    if (@import("source").svgSourceBytes(path)) |bytes| break :estimate bytes;
                     var metadata: native.Metadata = undefined;
                     if (native.image.probeWithCancel(path.ptr, &metadata, cancel) != 0) {
                         if (state.stop.load(.acquire)) return;
@@ -1150,7 +1153,9 @@ fn writeTransformed(job: *const HookJob, path: [:0]const u8, _: image_output.For
     defer image.destroy();
     if (!std.meta.eql(@as(?Stamp, image.stamp), job.source_stamp) or !std.meta.eql(image.link_stamp, job.link_stamp)) return error.SourceChanged;
     const c = native.types.c;
-    var source = image.pixels.image.?;
+    const raster = try native.image.rasterize(&image.pixels, image.pixels.width, image.pixels.height, null);
+    defer native.types.unref(raster);
+    var source = raster;
     var rotated: ?*c.VipsImage = null;
     defer native.types.unref(rotated);
     var horizontal: ?*c.VipsImage = null;
@@ -2689,14 +2694,22 @@ fn setWallpaper(state: *State, mode: desktop_wallpaper.Mode) !void {
     if (mode == .tile or mode == .scale) {
         var composed: ?*c.VipsImage = null;
         defer native.types.unref(composed);
+        const raster = if (mode == .tile and image.pixels.svg != null)
+            try native.image.renderSvg(image.pixels.svg.?.document, .{
+                .width = @min(@as(u32, @intCast(width)), image.pixels.width),
+                .height = @min(@as(u32, @intCast(height)), image.pixels.height),
+            }, .{}, null)
+        else
+            try native.image.rasterize(&image.pixels, @intCast(width), @intCast(height), null);
+        defer native.types.unref(raster);
         if (mode == .tile) {
-            const across = std.math.divCeil(c_int, width, @intCast(image.pixels.width)) catch return error.InvalidDisplay;
-            const down = std.math.divCeil(c_int, height, @intCast(image.pixels.height)) catch return error.InvalidDisplay;
+            const across = std.math.divCeil(c_int, width, raster.Xsize) catch return error.InvalidDisplay;
+            const down = std.math.divCeil(c_int, height, raster.Ysize) catch return error.InvalidDisplay;
             var repeated: ?*c.VipsImage = null;
             defer native.types.unref(repeated);
-            if (c.vips_replicate(image.pixels.image, &repeated, across, down, @as(?*anyopaque, null)) != 0) return error.RenderFailed;
+            if (c.vips_replicate(raster, &repeated, across, down, @as(?*anyopaque, null)) != 0) return error.RenderFailed;
             if (c.vips_extract_area(repeated, &composed, 0, 0, width, height, @as(?*anyopaque, null)) != 0) return error.RenderFailed;
-        } else if (c.vips_thumbnail_image(image.pixels.image, &composed, width, "height", height, "size", @as(c_int, c.VIPS_SIZE_FORCE), @as(?*anyopaque, null)) != 0) return error.RenderFailed;
+        } else if (c.vips_thumbnail_image(raster, &composed, width, "height", height, "size", @as(c_int, c.VIPS_SIZE_FORCE), @as(?*anyopaque, null)) != 0) return error.RenderFailed;
         if (c.vips_image_write_to_file(composed, staged.path().ptr, @as(?*anyopaque, null)) != 0) return error.ImageOutputFailed;
     } else {
         const screen: desktop_wallpaper.Size = .{ .width = @intCast(width), .height = @intCast(height) };
@@ -2737,7 +2750,8 @@ fn headless(state: *State) !void {
     const rendered = runtime.now();
     if (state.config.snapshot) |path| if (native.render.save(&frame, path.ptr) != 0) return error.SnapshotFailed;
     var buffer: [1024]u8 = undefined;
-    runtime.output(1, try std.fmt.bufPrint(&buffer, "{{\"backend\":\"libvips\",\"width\":{d},\"height\":{d},\"bits\":{d},\"decoded_bytes\":{d},\"decode_ms\":{d:.3},\"fit_ms\":{d:.3}}}\n", .{ image.pixels.width, image.pixels.height, image.pixels.bits, image.pixels.bytes, (decoded - start) * 1000, (rendered - decoded) * 1000 }));
+    const backend = if (image.pixels.svg != null) "svg" else "libvips";
+    runtime.output(1, try std.fmt.bufPrint(&buffer, "{{\"backend\":\"{s}\",\"width\":{d},\"height\":{d},\"bits\":{d},\"decoded_bytes\":{d},\"decode_ms\":{d:.3},\"fit_ms\":{d:.3}}}\n", .{ backend, image.pixels.width, image.pixels.height, image.pixels.bits, image.pixels.bytes, (decoded - start) * 1000, (rendered - decoded) * 1000 }));
 }
 pub fn run(args: []const [*:0]const u8) !void {
     const application = try memory.allocator().create(Application);
@@ -3033,14 +3047,16 @@ test "fused output matches the linear reference across profiles, transparency an
     native.types.bind(&context);
     defer native.types.bind(null);
     defer native.render.contextFinish();
-    inline for (.{ "tests/fixtures/alpha.content", "tests/fixtures/rgb16-orientation1.tif", "tests/fixtures/gray16.png" }) |path| {
+    inline for (.{ "tests/fixtures/alpha.content", "tests/fixtures/rgb16-orientation1.tif", "tests/fixtures/gray16.png", "tests/fixtures/viewport.svg" }) |path| {
         const image = try decodeWithAllocator(path, std.testing.allocator);
         defer image.destroy();
+        const fit_scale: f64 = if (image.pixels.svg != null) 0.0001 else 1;
         for ([_]f64{ 0, 1.8 }) |gamma| {
             try std.testing.expectEqual(@as(c_int, 0), native.render.testOutput(1, gamma));
             try std.testing.expectEqual(@as(c_int, 0), native.render.begin());
             defer native.render.end();
-            for ([_]f64{ 0.125, 1, 3.25 }) |scale| for ([_]c_uint{ 0, 1, 12 }) |transform| for ([_]bool{ false, true }) |checker| for ([_][2]f64{ .{ 1, 0 }, .{ -1000, -1000 }, .{ -1.25, 2.5 }, .{ 20, 20 } }) |offset| {
+            for ([_]f64{ 0.125, 1, 3.25 }) |multiplier| for ([_]c_uint{ 0, 1, 12 }) |transform| for ([_]bool{ false, true }) |checker| for ([_][2]f64{ .{ 1, 0 }, .{ -1000, -1000 }, .{ -1.25, 2.5 }, .{ 20, 20 } }) |offset| {
+                const scale = fit_scale * multiplier;
                 var reference: native.Frame = .{};
                 defer native.render.free(&reference);
                 var prepared: native.Frame = .{};

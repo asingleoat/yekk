@@ -1,0 +1,51 @@
+--- a/crates/c-api/lib.rs
++++ b/crates/c-api/lib.rs
+@@ -120,7 +120,39 @@
+ /// Should be destroyed via #resvg_options_destroy.
+ #[unsafe(no_mangle)]
+-pub extern "C" fn resvg_options_create() -> *mut resvg_options {
+-    Box::into_raw(Box::new(resvg_options {
+-        options: usvg::Options::default(),
+-    }))
++pub extern "C" fn yekk_resvg_options_create() -> *mut resvg_options {
++    let options = usvg::Options {
++        image_href_resolver: usvg::ImageHrefResolver {
++            resolve_string: Box::new(|_, _| None),
++            ..Default::default()
++        },
++        ..Default::default()
++    };
++
++    #[cfg(feature = "text")]
++    let options = {
++        use std::sync::{Arc, OnceLock};
++
++        let mut options = options;
++        let select = usvg::FontResolver::default_font_selector();
++        options.font_resolver.select_font = Box::new(move |font, db| {
++            static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
++            // No font IDs exist in the tree when its database is empty.
++            if db.faces().next().is_none() {
++                *db = FONTS.get_or_init(|| {
++                    let mut fonts = usvg::fontdb::Database::new();
++                    fonts.load_system_fonts();
++                    if cfg!(target_os = "linux") {
++                        fonts.set_sans_serif_family("DejaVu Sans");
++                        fonts.set_serif_family("DejaVu Serif");
++                        fonts.set_monospace_family("DejaVu Sans Mono");
++                    }
++                    Arc::new(fonts)
++                }).clone();
++            }
++            select(font, db)
++        });
++        options
++    };
++
++    Box::into_raw(Box::new(resvg_options { options }))
+ }
+--- a/crates/c-api/resvg.h
++++ b/crates/c-api/resvg.h
+@@ -153 +153 @@
+-resvg_options *resvg_options_create(void);
++resvg_options *yekk_resvg_options_create(void);

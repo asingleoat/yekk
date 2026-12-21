@@ -467,7 +467,8 @@ fn requireLocalPath(path: []const u8) !void {
 pub fn candidate(name: []const u8) bool {
     const ext = std.fs.path.extension(name);
     inline for (.{ ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".gif", ".bmp", ".webp", ".heic", ".heif", ".avif", ".jxl", ".pbm", ".pgm", ".ppm", ".pnm" }) |supported| if (std.ascii.eqlIgnoreCase(ext, supported)) return true;
-    return @import("source").rawCandidate(name);
+    const source = @import("source");
+    return source.rawCandidate(name) or source.svgCandidate(name);
 }
 
 pub fn natural(a: []const u8, b: []const u8) std.math.Order {

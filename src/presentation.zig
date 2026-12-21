@@ -6,6 +6,8 @@ const Image = @import("image.zig").Image;
 const tiff = @import("tiff_pixels");
 const Overview = @import("image.zig").TiffOverview;
 const sampling = @import("viewport_sampling.zig");
+const svg = @import("svg");
+const Extent = @import("raster").Extent;
 pub const Purpose = @import("image.zig").SurfacePurpose;
 pub const Surface = @import("image.zig").Surface;
 pub const Request = @import("image.zig").RenderRequest;
@@ -36,7 +38,7 @@ fn nearestTiffViewport(image: *const Image, request: Request, cancel: ?*const st
     const width: f64 = @floatFromInt(image.width);
     const height: f64 = @floatFromInt(image.height);
     const pixel_bytes = image.bits_per_component / 2;
-    const source_stride = n.CGImageGetBytesPerRow(image.native);
+    const source_stride = n.CGImageGetBytesPerRow(image.raster());
     const source = (image.slab orelse return error.RenderFailed)[image.pixel_offset..][0..image.decoded_bytes];
     const stride = @as(usize, request.width) * pixel_bytes;
     const pixels = try std.heap.c_allocator.alloc(u8, stride * request.height);
@@ -64,8 +66,8 @@ fn nearestTiffViewport(image: *const Image, request: Request, cancel: ?*const st
     const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
     owned = false;
     defer n.CFRelease(provider);
-    const color = n.CGImageGetColorSpace(image.native) orelse return error.RenderFailed;
-    const bitmap = (n.CGImageGetBitmapInfo(image.native) & ~@as(u32, 0x1f)) | 1;
+    const color = n.CGImageGetColorSpace(image.raster()) orelse return error.RenderFailed;
+    const bitmap = (n.CGImageGetBitmapInfo(image.raster()) & ~@as(u32, 0x1f)) | 1;
     return n.CGImageCreate(request.width, request.height, image.bits_per_component, pixel_bytes * 8, stride, color, bitmap, provider, null, false, 0) orelse error.RenderFailed;
 }
 
@@ -105,8 +107,8 @@ fn sample(image: *const Image, request: Request, viewport: sampling.View, reduce
         .pixels = image.ownedPixels() orelse return error.RenderFailed,
         .width = image.width,
         .height = image.height,
-        .row_bytes = n.CGImageGetBytesPerRow(image.native),
-        .format = if (image.bits_per_component == 16) .srgb16 else if (n.CGImageGetBitmapInfo(image.native) & 0x1f == 6) .xrgb8 else .srgb8,
+        .row_bytes = n.CGImageGetBytesPerRow(image.raster()),
+        .format = if (image.bits_per_component == 16) .srgb16 else if (n.CGImageGetBitmapInfo(image.raster()) & 0x1f == 6) .xrgb8 else .srgb8,
     };
     try sampling.render(source, view, std.mem.bytesAsSlice([4]u16, pixels), decode.workers, decode.cancel);
     const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
@@ -148,6 +150,19 @@ pub const Renderer = struct {
         return self.prepareScheduled(image, request, .{ .workers = self.workers });
     }
     pub fn prepareScheduled(self: *const Renderer, image: *Image, request: Request, decode: Decode) !Surface {
+        if (image.backing == .svg) {
+            const document = image.backing.svg;
+            const t = request.transform;
+            const source_height: f64 = @floatFromInt(image.height);
+            return .{ .request = request, .image = try renderSvg(document, .{ .width = request.width, .height = request.height }, .{
+                .xx = t.a,
+                .yx = -t.b,
+                .xy = -t.c,
+                .yy = t.d,
+                .x = t.tx + t.c * source_height,
+                .y = @as(f64, @floatFromInt(request.height)) - t.ty - t.d * source_height,
+            }, decode.cancel) };
+        }
         const view = try View.init(request, image.width, image.height);
         try checkCancellation(decode.cancel);
 
@@ -175,21 +190,21 @@ pub const Renderer = struct {
             defer n.CFRelease(context);
             if (view.region) |region| {
                 if (overview) |reduced| {
-                    n.CGContextClipToRect(context, imageRect(image.native));
+                    n.CGContextClipToRect(context, imageRect(image.raster()));
                     const factor: f64 = @floatFromInt(reduced.reduction.factor());
                     const size = imageRect(reduced.image).size;
                     const height = size.height * factor;
                     n.CGContextDrawImage(context, n.rect(0, @as(f64, @floatFromInt(image.height)) - height, size.width * factor, height), reduced.image);
                 } else if (region.width == image.width and region.height == image.height and image.decoded_bytes <= 64 * 1024 * 1024) {
                     // A complete, modest source needs no crop or copy.
-                    n.CGContextDrawImage(context, imageRect(image.native), image.native);
+                    n.CGContextDrawImage(context, imageRect(image.raster()), image.raster());
                 } else {
                     try drawTiff(context, image, region, @min(view.scale_x, view.scale_y), decode.cancel);
                 }
             }
             return .{ .request = request, .image = try finish(context, decode.cancel) };
         }
-        return .{ .request = request, .image = try drawImage(image.native, request, self.linear, decode.cancel) };
+        return .{ .request = request, .image = try drawImage(image.raster(), request, self.linear, decode.cancel) };
     }
 };
 
@@ -295,6 +310,36 @@ fn checkCancellation(cancel: ?*const std.atomic.Value(bool)) error{Cancelled}!vo
     if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
 }
 
+fn renderSvg(document: svg.Document, size: Extent, transform: svg.Transform, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    const bytes = try svg.storageBytes(size);
+    const available = n.availableMemory();
+    if (available != 0 and bytes > available) return error.OutOfMemory;
+    const pixels = try std.heap.c_allocator.alloc(u8, bytes);
+    var provider_owns = false;
+    errdefer if (!provider_owns) std.heap.c_allocator.free(pixels);
+    try document.render(size, transform, pixels, cancel);
+    const color = n.CGColorSpaceCreateWithName(n.kCGColorSpaceSRGB) orelse return error.OutOfMemory;
+    defer n.CFRelease(color);
+    const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
+    provider_owns = true;
+    defer n.CFRelease(provider);
+    return n.CGImageCreate(size.width, size.height, 8, 32, @as(usize, size.width) * 4, color, 0x4001, provider, null, false, 0) orelse error.RenderFailed;
+}
+
+/// Raster exports use the intrinsic size. Thumbnails use their output extent.
+pub fn rasterize(image: *const Image, width: u32, height: u32, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
+    return switch (image.backing) {
+        .raster => |native| n.CFRetain(native),
+        .svg => |document| blk: {
+            const size = svg.fit(document.extent, width, height);
+            break :blk try renderSvg(document, size, .{
+                .xx = @as(f64, @floatFromInt(size.width)) / @as(f64, @floatFromInt(document.extent.width)),
+                .yy = @as(f64, @floatFromInt(size.height)) / @as(f64, @floatFromInt(document.extent.height)),
+            }, cancel);
+        },
+    };
+}
+
 fn imageRect(image: n.Ref) n.Rect {
     return n.rect(0, 0, @floatFromInt(n.CGImageGetWidth(image)), @floatFromInt(n.CGImageGetHeight(image)));
 }
@@ -324,7 +369,7 @@ fn drawImage(image: n.Ref, request: Request, color: n.Ref, cancel: ?*const std.a
 /// working memory even when the source spans tens of thousands of pixels.
 fn cropPacked(image: *const Image, region: tiff.Region, cancel: ?*const std.atomic.Value(bool)) !n.Ref {
     const source = image.ownedPixels() orelse return error.RenderFailed;
-    const source_stride = n.CGImageGetBytesPerRow(image.native);
+    const source_stride = n.CGImageGetBytesPerRow(image.raster());
     const pixel_bytes = image.bits_per_component / 2;
     const stride = @as(usize, region.width) * pixel_bytes;
     const pixels = try std.heap.c_allocator.alloc(u8, stride * region.height);
@@ -338,7 +383,7 @@ fn cropPacked(image: *const Image, region: tiff.Region, cancel: ?*const std.atom
     const provider = n.CGDataProviderCreateWithData(null, pixels.ptr, pixels.len, releaseViewport) orelse return error.OutOfMemory;
     owned = false;
     defer n.CFRelease(provider);
-    return n.CGImageCreate(region.width, region.height, image.bits_per_component, pixel_bytes * 8, stride, n.CGImageGetColorSpace(image.native).?, n.CGImageGetBitmapInfo(image.native), provider, null, true, 0) orelse error.RenderFailed;
+    return n.CGImageCreate(region.width, region.height, image.bits_per_component, pixel_bytes * 8, stride, n.CGImageGetColorSpace(image.raster()).?, n.CGImageGetBitmapInfo(image.raster()), provider, null, true, 0) orelse error.RenderFailed;
 }
 
 fn drawTiff(context: n.Ref, image: *Image, region: tiff.Region, scale: f64, cancel: ?*const std.atomic.Value(bool)) !void {

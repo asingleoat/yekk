@@ -8,6 +8,7 @@ const Frame = t.Frame;
 const Image = t.Image;
 const options = @import("build_options");
 const color = @import("color");
+const svg = @import("svg");
 pub fn contentScale() f32 {
     return t.current().content_scale;
 }
@@ -136,7 +137,7 @@ pub fn testOutput(scale: f32, gamma: f64) c_int {
 }
 pub fn render(image: *Image, width: c_int, height: c_int, scale: f64, x: f64, y: f64, nearest: c_int, transform: c_uint, frame: *Frame) c_int {
     frame.* = .{};
-    renderImage(image, width, height, scale, x, y, nearest != 0, transform, frame) catch |err| return if (err == error.OutOfMemory) -2 else -1;
+    renderImage(image, .{ .width = width, .height = height, .scale = scale, .x = x, .y = y, .nearest = nearest != 0, .transform = transform }, frame, null) catch |err| return if (err == error.OutOfMemory) -2 else -1;
     return 0;
 }
 pub const View = t.View;
@@ -293,15 +294,15 @@ fn prepareImpl(image: *Image, view: View, overlay: [:0]const u8, checker: bool, 
             var adjusted = view;
             adjusted.x += @as(f64, @floatFromInt(region.x)) * view.scale;
             adjusted.y += @as(f64, @floatFromInt(region.y)) * view.scale;
-            return preparePixels(&cropped, adjusted, overlay, checker, frame);
+            return preparePixels(&cropped, adjusted, overlay, checker, frame, load_options.cancel);
         }
     }
-    return preparePixels(image, view, overlay, checker, frame);
+    return preparePixels(image, view, overlay, checker, frame, load_options.cancel);
 }
-fn preparePixels(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame) !void {
+fn preparePixels(image: *Image, view: View, overlay: [:0]const u8, checker: bool, frame: *Frame, cancel: ?*const std.atomic.Value(bool)) !void {
     const w = t.current();
     if (overlay.len > 0 or w.menu_labels != null) {
-        try renderImage(image, view.width, view.height, view.scale, view.x, view.y, view.nearest, view.transform, frame);
+        try renderImage(image, view, frame, cancel);
         errdefer free(frame);
         try finishLinear(frame, overlay.ptr, checker);
         return;
@@ -314,10 +315,13 @@ fn preparePixels(image: *Image, view: View, overlay: [:0]const u8, checker: bool
             return;
         }
     }
+    if (image.svg != null and w.display_transform == null) return prepareSvg(image, view, checker, frame, cancel);
     var profile: c_int = 0;
-    if (c.vips_image_get_typeof(image.image, "yekk-native-profile") != 0) _ = c.vips_image_get_int(image.image, "yekk-native-profile", &profile);
+    if (image.image) |source| {
+        if (c.vips_image_get_typeof(source, "yekk-native-profile") != 0) _ = c.vips_image_get_int(source, "yekk-native-profile", &profile);
+    }
     const raw = image.opaque_source and profile == 0 and w.display_transform == null and view.scale == 1 and view.x == @floor(view.x) and view.y == @floor(view.y);
-    const canvas = try buildView(image, view, if (raw) .encoded_rgba else if (image.opaque_source) .linear_rgb else .linear_rgba);
+    const canvas = try buildView(image, view, if (raw) .encoded_rgba else if (image.opaque_source) .linear_rgb else .linear_rgba, cancel);
     const source = canvas.image;
     defer t.unref(source);
     if (!raw and w.display_transform == null and w.encoding == null) w.encoding = .init();
@@ -362,32 +366,82 @@ fn preparePixels(image: *Image, view: View, overlay: [:0]const u8, checker: bool
     frame.width = view.width;
     frame.height = view.height;
     frame.output_epoch = w.worker_epoch;
-    if (view.fitted) {
-        // Retain the prepared fit surface while visiting actual size. Frames
-        // hold a native reference, so replacing this cache cannot invalidate UI pixels.
-        if (c.vips_image_new_from_memory(frame.pixels, frame.bytes, view.width, view.height, 4, c.VIPS_FORMAT_UCHAR)) |preview| {
-            c.g_object_set_data_full(@ptrCast(preview), "yekk-preview-pixels", frame.pixels, c.g_free);
-            frame.storage = .{ .native = preview };
-            if (image.preview) |old| t.unref(old.surface);
-            image.preview = .{ .view = view, .epoch = w.worker_epoch, .checker = checker, .surface = @ptrCast(@alignCast(c.g_object_ref(preview))) };
-        }
+    if (view.fitted) retainFit(image, view, checker, frame);
+}
+
+fn retainFit(image: *Image, view: View, checker: bool, frame: *Frame) void {
+    // Frames hold a reference to their pixels after the fit cache is replaced.
+    if (c.vips_image_new_from_memory(frame.pixels, frame.bytes, view.width, view.height, 4, c.VIPS_FORMAT_UCHAR)) |preview| {
+        c.g_object_set_data_full(@ptrCast(preview), "yekk-preview-pixels", frame.pixels, c.g_free);
+        frame.storage = .{ .native = preview };
+        if (image.preview) |old| t.unref(old.surface);
+        image.preview = .{ .view = view, .epoch = frame.output_epoch, .checker = checker, .surface = @ptrCast(@alignCast(c.g_object_ref(preview))) };
     }
 }
-fn renderImage(image: *Image, width: c_int, height: c_int, scale: f64, x: f64, y: f64, nearest: bool, transform: c_uint, frame: *Frame) !void {
-    const canvas = try buildView(image, .{ .width = width, .height = height, .scale = scale, .x = x, .y = y, .nearest = nearest, .transform = transform }, .linear_rgba);
-    const view = canvas.image;
-    defer t.unref(view);
+
+fn prepareSvg(image: *Image, view: View, checker: bool, frame: *Frame, cancel: ?*const std.atomic.Value(bool)) !void {
+    if (view.width <= 0 or view.height <= 0 or !(view.scale > 0)) return error.InvalidViewport;
     if (failAllocation()) return error.OutOfMemory;
-    const pixels = c.vips_image_write_to_memory(view, &frame.bytes) orelse return error.OutOfMemory;
+    const document = image.svg.?.document;
+    const size: @import("raster").Extent = .{ .width = @intCast(view.width), .height = @intCast(view.height) };
+    const bytes = try svg.storageBytes(size);
+    const lease = if (!view.fitted and view.scale >= 1) try acquireSurface(bytes) else null;
+    if (lease == null) try image_api.reserveTemporary(bytes);
+    defer image_api.releaseTemporary(if (lease) |held| held.reserved else bytes);
+    const w = t.current();
+    frame.* = .{
+        .storage = if (lease) |held| .{ .reusable = held.surface } else .owned,
+        .pixels = if (lease) |held| held.surface.pixels else c.g_try_malloc(bytes) orelse return error.OutOfMemory,
+        .width = view.width,
+        .height = view.height,
+        .bytes = bytes,
+        .output_epoch = w.worker_epoch,
+    };
+    errdefer free(frame);
+
+    const data: [*]u8 = @ptrCast(frame.pixels.?);
+    const matrix = svg.Transform.view(document.extent, view.scale, view.x, view.y, @truncate(view.transform), @truncate(view.transform >> 2));
+    try document.render(size, matrix, data[0..bytes], cancel);
+    if (w.encoding == null) w.encoding = .init();
+    const encoded_background = palette(w, checker);
+    const background = backgroundValues(w, checker);
+    const check_size: usize = @intFromFloat(@max(1, 12 * contentScale()));
+    const pixels = std.mem.bytesAsSlice([4]u8, data[0..bytes]);
+    for (0..size.height) |y| {
+        const row = pixels[y * size.width ..][0..size.width];
+        for (row, 0..) |*rgba, x| {
+            const sample = rgba[3];
+            if (sample == 255) continue;
+            const bg: usize = @intFromBool(checker and ((x / check_size) ^ (y / check_size)) & 1 != 0);
+            if (sample == 0) {
+                rgba.* = encoded_background[bg];
+                continue;
+            }
+            const alpha: f32 = @floatCast(@as(f64, @floatFromInt(sample)) * (1.0 / 255.0));
+            inline for (0..3) |ch| {
+                const source = image_api.linear8(image_api.straight(rgba[ch], sample)) * alpha;
+                rgba[ch] = w.encoding.?.encode(source + background[bg][ch] * (1 - alpha));
+            }
+            rgba[3] = 255;
+        }
+    }
+    if (view.fitted) retainFit(image, view, checker, frame);
+}
+
+fn renderImage(image: *Image, view: View, frame: *Frame, cancel: ?*const std.atomic.Value(bool)) !void {
+    const canvas = try buildView(image, view, .linear_rgba, cancel);
+    defer t.unref(canvas.image);
+    if (failAllocation()) return error.OutOfMemory;
+    const pixels = c.vips_image_write_to_memory(canvas.image, &frame.bytes) orelse return error.OutOfMemory;
     frame.pixels = pixels;
-    frame.width = width;
-    frame.height = height;
+    frame.width = view.width;
+    frame.height = view.height;
     frame.linear = 1;
     frame.output_epoch = t.current().worker_epoch;
 }
 const Canvas = struct { image: *c.VipsImage, coverage: ?c.VipsRect };
 const ViewFormat = enum { encoded_rgba, linear_rgb, linear_rgba };
-fn buildView(image: *Image, view: View, format: ViewFormat) !Canvas {
+fn buildView(image: *Image, view: View, format: ViewFormat, cancel: ?*const std.atomic.Value(bool)) !Canvas {
     const raw = format == .encoded_rgba;
     const width = view.width;
     const height = view.height;
@@ -397,6 +451,13 @@ fn buildView(image: *Image, view: View, format: ViewFormat) !Canvas {
     const nearest = view.nearest;
     const transform = view.transform;
     if (width <= 0 or height <= 0 or !std.math.isFinite(requested_scale) or requested_scale <= 0 or !std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidViewport;
+    if (image.svg) |vector| {
+        const matrix = svg.Transform.view(vector.document.extent, requested_scale, x, y, @truncate(transform), @truncate(transform >> 2));
+        const surface = try image_api.renderSvg(vector.document, .{ .width = @intCast(width), .height = @intCast(height) }, matrix, cancel);
+        defer t.unref(surface);
+        var raster: Image = .{ .image = surface, .bits = 8 };
+        return .{ .image = try image_api.linearSource(&raster), .coverage = .{ .left = 0, .top = 0, .width = width, .height = height } };
+    }
     if (!raw and image.working == null) image.working = try image_api.linearSource(image);
     var source = if (raw) image.image.? else image.working.?;
     var resized: ?*c.VipsImage = null;

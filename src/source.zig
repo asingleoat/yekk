@@ -31,7 +31,23 @@ pub fn exists(path: []const u8) bool {
     return files.stat(terminated.ptr, &stat) == 0 or (runtime.errno().* != c.ENOENT and runtime.errno().* != c.ENOTDIR);
 }
 
-pub const Format = union(enum) { other, tiff, pnm, png, jpeg, webp, jxl, raw, bmp: @import("bmp").Header };
+pub const Format = union(enum) { other, tiff, pnm, png, jpeg, webp, jxl, raw, svg, bmp: @import("bmp").Header };
+pub const svg_suffixes = .{ ".svg", ".svgz" };
+pub fn svgCandidate(path: []const u8) bool {
+    const std = @import("std");
+    const extension = std.fs.path.extension(path);
+    inline for (svg_suffixes) |suffix| if (std.ascii.eqlIgnoreCase(extension, suffix)) return true;
+    return false;
+}
+
+/// Vector sources only need parsed document storage during prefetch.
+pub fn svgSourceBytes(path: [:0]const u8) ?u64 {
+    if (!svgCandidate(path)) return null;
+    const file = open(path, false) catch return null;
+    defer file.close();
+    return if (file.format == .svg) @intCast(file.stamp.bytes) else null;
+}
+
 pub const raw_suffixes = .{ ".arw", ".sr2", ".srf", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".raf", ".dng", ".orf", ".rw2", ".pef", ".srw" };
 pub fn rawCandidate(path: []const u8) bool {
     const std = @import("std");
@@ -115,6 +131,7 @@ pub fn open(path: [:0]const u8, completeness: bool) Error!Open {
         format = .{ .bmp = try @import("bmp").Header.read(header[0..@intCast(length)], @intCast(stat.st_size)) };
     }
     if ((format == .other or format == .tiff) and rawCandidate(path)) format = .raw;
+    if (format == .other and svgCandidate(path)) format = .svg;
     return .{ .fd = fd, .stamp = Stamp.fromStat(stat), .format = format };
 }
 

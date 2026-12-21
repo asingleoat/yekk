@@ -1092,6 +1092,7 @@ fn aggressivePrefetch(selected: usize) void {
 fn loadJob(job: *Job, before: Stamp) decoder.Failure!?*Image {
     if (job.aggressive) {
         const estimate = job.known_estimate orelse estimate: {
+            if (@import("source").svgSourceBytes(job.path)) |bytes| break :estimate bytes;
             const metadata = try decoder.metadataWithCancel(job.path, job.limits.cancel);
             break :estimate cache.prefetchEstimate(metadata.width, metadata.height, @intCast(@max(0, before.bytes)));
         };
@@ -1870,8 +1871,10 @@ fn writeTransformed(job: *const Aux, path: [:0]const u8, format: image_output.Fo
     const source_image = try decoder.loadWithLimits(job.path, 0, memory.allocator(), .{ .cancel = &s.cancel });
     defer source_image.destroy();
     if (job.stamp) |stamp| if (!std.meta.eql(@as(?Stamp, stamp), Stamp.read(job.path))) return error.SourceChanged;
-    if (job.rotation == 0 and job.mirror == 0) return writeImage(source_image.native, path, format);
-    const transformed = try presentation.copyOriented(source_image.native, job.rotation, job.mirror, &s.cancel);
+    const raster = try presentation.rasterize(source_image, source_image.width, source_image.height, &s.cancel);
+    defer n.CFRelease(raster);
+    if (job.rotation == 0 and job.mirror == 0) return writeImage(raster, path, format);
+    const transformed = try presentation.copyOriented(raster, job.rotation, job.mirror, &s.cancel);
     defer n.CFRelease(transformed);
     try writeImage(transformed, path, format);
 }
@@ -3338,7 +3341,9 @@ const SheetBackend = struct {
         const context = try bitmap(canvas);
         defer n.CFRelease(context);
         n.CGContextSetAlpha(context, @as(f64, @floatFromInt(sheet_options.opacity)) / 255);
-        n.CGContextDrawImage(context, n.rect(@floatFromInt(out.x), @floatFromInt(canvas.height - out.y - out.height), @floatFromInt(out.width), @floatFromInt(out.height)), pixels.native);
+        const raster = try presentation.rasterize(pixels, out.width, out.height, &s.cancel);
+        defer n.CFRelease(raster);
+        n.CGContextDrawImage(context, n.rect(@floatFromInt(out.x), @floatFromInt(canvas.height - out.y - out.height), @floatFromInt(out.width), @floatFromInt(out.height)), raster);
         return .{ .width = pixels.source_width, .height = pixels.source_height };
     }
     pub fn label(canvas: contact_sheet.Canvas, text: [:0]const u8, area: contact_sheet.Rect, font: ?Font) !void {
@@ -3453,12 +3458,14 @@ fn setWallpaper() !void {
         defer n.CFRelease(context);
         const mode = s.cli.wallpaper.?;
         const box = desktop_wallpaper.placement(mode, extent, .{ .width = image.source_width, .height = image.source_height }, s.cli.geometry);
+        const raster = try presentation.rasterize(image, extent.width, extent.height, &s.cancel);
+        defer n.CFRelease(raster);
         const rows: usize = if (mode == .tile) @intFromFloat(@ceil(@as(f64, @floatFromInt(extent.height)) / box.height)) else 1;
         const columns: usize = if (mode == .tile) @intFromFloat(@ceil(@as(f64, @floatFromInt(extent.width)) / box.width)) else 1;
         for (0..rows) |row| for (0..columns) |col| {
             const x = box.x + @as(f64, @floatFromInt(col)) * box.width;
             const y = box.y + @as(f64, @floatFromInt(row)) * box.height;
-            n.CGContextDrawImage(context, n.rect(x, @as(f64, @floatFromInt(extent.height)) - y - box.height, box.width, box.height), image.native);
+            n.CGContextDrawImage(context, n.rect(x, @as(f64, @floatFromInt(extent.height)) - y - box.height, box.width, box.height), raster);
         };
         const wallpaper_image = n.CGBitmapContextCreateImage(context) orelse return error.RenderFailed;
         defer n.CFRelease(wallpaper_image);
@@ -3662,6 +3669,7 @@ pub fn run(argc: c_int, argv: [*][*:0]const u8) c_int {
         }
         if (std.mem.eql(u8, arg, "formats")) {
             n.output(1, ".jxl\n");
+            inline for (@import("source").svg_suffixes) |suffix| n.output(1, suffix ++ "\n");
             inline for (@import("source").raw_suffixes) |suffix| n.output(1, suffix ++ "\n");
             const formats = n.CGImageSourceCopyTypeIdentifiers();
             defer n.CFRelease(formats);

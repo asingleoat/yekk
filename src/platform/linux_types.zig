@@ -24,6 +24,10 @@ pub const Preview = struct {
 };
 pub const Image = struct {
     image: ?*c.VipsImage = null,
+    svg: ?struct {
+        document: @import("svg").Document,
+        owner: *anyopaque,
+    } = null,
     width: u32 = 0,
     height: u32 = 0,
     bits: u32 = 0,

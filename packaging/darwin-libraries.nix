@@ -1,12 +1,17 @@
-{ pkgs, zigObjc, nixpkgsSource, zig }:
+{ pkgs, zigObjc, nixpkgsSource, zig, resvg }:
 let
   lib = pkgs.lib;
-  packages = (with pkgs; [ libtiff zlib libdeflate libjpeg lerc xz zstd libwebp libjxl libraw brotli libhwy lcms2 gettext zig ])
+  licenseId = import ./license-id.nix lib;
+  packages = (with pkgs; [
+    libtiff zlib libdeflate libjpeg lerc xz zstd libwebp libjxl libraw brotli libhwy lcms2 gettext zig resvg
+  ])
     ++ lib.optional pkgs.stdenv.hostPlatform.isAarch64 pkgs.llvmPackages.openmp;
   sources = pkgs.linkFarm "yekk-macos-library-sources" (map (package: {
     name = package.pname;
     path = package.src;
   }) packages ++ [
+    { name = "resvg-rust-dependencies"; path = resvg.cargoDeps; }
+    { name = "yekk-resvg-local.patch"; path = ./resvg-local.patch; }
     { name = "zig-objc"; path = zigObjc; }
     { name = "nixpkgs-build-recipes"; path = nixpkgsSource; }
   ] ++ lib.optionals pkgs.stdenv.hostPlatform.isAarch64 [
@@ -18,8 +23,7 @@ let
       name = package.pname;
       version = package.version;
       homepage = package.meta.homepage or "";
-      licenses = map (license: license.spdxId or license.shortName)
-        (lib.toList package.meta.license);
+      licenses = map licenseId (lib.toList package.meta.license);
     }) packages ++ [{ name = "zig-objc"; version = zigObjc.rev; licenses = [ "MIT" ]; }]
   ));
 in {

@@ -32,7 +32,7 @@ test "PNM native providers retain the shared decoder's precision and single slab
         try std.testing.expectEqual(@as(u32, 3), image.width);
         try std.testing.expectEqual(@as(u32, 2), image.height);
         const bits: usize = if (std.mem.indexOf(u8, name, "16") != null) 16 else 8;
-        try std.testing.expectEqual(bits, n.CGImageGetBitsPerComponent(image.native));
+        try std.testing.expectEqual(bits, n.CGImageGetBitsPerComponent(image.raster()));
         if (bits == 16 and std.mem.endsWith(u8, name, ".ppm")) {
             const samples: *const [4]u16 = @ptrCast(@alignCast(image.ownedPixels().?.ptr));
             try std.testing.expectEqualSlices(u16, &.{ 0x1234, 0xabcd, 0xff, 65535 }, samples);
@@ -56,7 +56,7 @@ test "contents identify a PNG with an unrelated extension, including alpha" {
         defer n.CFRelease(space);
         const context = n.CGBitmapContextCreate(&pixels, 3, 2, 8, 12, space, 0x4001).?; // RGBA premultiplied, byte-order big
         defer n.CFRelease(context);
-        n.CGContextDrawImage(context, n.rect(0, 0, 3, 2), image.native);
+        n.CGContextDrawImage(context, n.rect(0, 0, 3, 2), image.raster());
         var alpha: [6]u8 = undefined;
         for (&alpha, 0..) |*a, i| a.* = pixels[i * 4 + 3];
         std.mem.sort(u8, &alpha, {}, std.sort.asc(u8));
@@ -107,7 +107,7 @@ test "shared JPEG providers preserve orientation, color tags and a single alloca
         const context = n.CGBitmapContextCreate(&ours, image.width, image.height, 8, @as(usize, image.width) * 4, space, 0x4001).?;
         defer n.CFRelease(context);
         const rect = n.rect(0, 0, @floatFromInt(image.width), @floatFromInt(image.height));
-        n.CGContextDrawImage(context, rect, image.native);
+        n.CGContextDrawImage(context, rect, image.raster());
         // Compare the displayed pixels with the stock JPEG decoder. ImageIO
         // uses different chroma interpolation, most visibly on tiny images.
         for (ours[0..count], reference.pixels) |a, b| try std.testing.expect(@abs(@as(i16, a) - @as(i16, b)) <= 1);
@@ -130,7 +130,7 @@ test "shared PNG samples match ImageIO in an unscaled sRGB bitmap" {
         defer n.CFRelease(space);
         var ours: [17 * 19 * 4]u8 = @splat(0);
         var theirs: [17 * 19 * 4]u8 = @splat(0);
-        for ([_]struct { native: n.Ref, bytes: []u8 }{ .{ .native = owned.native, .bytes = &ours }, .{ .native = reference.native, .bytes = &theirs } }) |value| {
+        for ([_]struct { native: n.Ref, bytes: []u8 }{ .{ .native = owned.raster(), .bytes = &ours }, .{ .native = reference.raster(), .bytes = &theirs } }) |value| {
             const context = n.CGBitmapContextCreate(value.bytes.ptr, 17, 19, 8, 17 * 4, space, 0x4001).?;
             defer n.CFRelease(context);
             n.CGContextDrawImage(context, n.rect(0, 0, 17, 19), value.native);
@@ -219,9 +219,9 @@ test "libtiff preserves all RGB16 values in both byte orders and all orientation
         try std.testing.expectEqual(@as(usize, 1), allocator.alloc_index);
         const width: usize = if (orientation >= 5) 2 else 3;
         try std.testing.expectEqual(width, image.width);
-        const data = n.CGDataProviderCopyData(n.CGImageGetDataProvider(image.native)).?;
+        const data = n.CGDataProviderCopyData(n.CGImageGetDataProvider(image.raster())).?;
         const bytes = n.CFDataGetBytePtr(data);
-        const row = n.CGImageGetBytesPerRow(image.native);
+        const row = n.CGImageGetBytesPerRow(image.raster());
         for (map, 0..) |index, pixel| {
             const offset = pixel / width * row + pixel % width * 8;
             for (source[index], 0..) |value, channel| try std.testing.expectEqual(value, std.mem.readInt(u16, bytes[offset + channel * 2 ..][0..2], .little));
@@ -235,7 +235,7 @@ test "libtiff preserves all RGB16 values in both byte orders and all orientation
 test "provider pins TIFF pixels after the application releases its last image ref" {
     var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const image = try decoder.loadWithAllocator("tests/fixtures/rgb16-orientation1.tif", 0, allocator.allocator());
-    const native = n.CFRetain(image.native);
+    const native = n.CFRetain(image.raster());
     image.destroy();
     try std.testing.expectEqual(@as(usize, 0), allocator.freed_bytes);
     const data = n.CGDataProviderCopyData(n.CGImageGetDataProvider(native)).?;
@@ -253,10 +253,10 @@ test "big-endian RGB16 tiles preserve samples across clipped tile edges" {
     const image = try decoder.loadWithAllocator("tests/fixtures/rgb16-tiled-big.tif", 0, std.testing.allocator);
     defer image.destroy();
     try std.testing.expectEqual(decoder.Backend.libtiff, image.backend);
-    const data = n.CGDataProviderCopyData(n.CGImageGetDataProvider(image.native)).?;
+    const data = n.CGDataProviderCopyData(n.CGImageGetDataProvider(image.raster())).?;
     defer n.CFRelease(data);
     const bytes = n.CFDataGetBytePtr(data);
-    const row_bytes = n.CGImageGetBytesPerRow(image.native);
+    const row_bytes = n.CGImageGetBytesPerRow(image.raster());
     for (0..18) |y| for (0..19) |x| {
         const expected = [_]u16{ @truncate(x * 1431 + y * 73), @truncate(x * 17 + y * 157), @truncate((x ^ y) * 256) };
         for (expected, 0..) |value, channel| try std.testing.expectEqual(value, std.mem.readInt(u16, bytes[y * row_bytes + x * 8 + channel * 2 ..][0..2], .little));
@@ -319,7 +319,7 @@ test "cache-blocked rotation preserves every sample after scratch becomes reclai
     try std.testing.expect(image.scratch_reclaimable_bytes > 0);
     try std.testing.expectEqual(@as(u32, 64), image.width);
     try std.testing.expectEqual(@as(u32, 257), image.height);
-    const native = n.CFRetain(image.native);
+    const native = n.CFRetain(image.raster());
     image.destroy(); // Native provider must continue pinning the pixel allocation.
     try std.testing.expectEqual(@as(usize, 0), counted.freed_bytes);
     const data = n.CGDataProviderCopyData(n.CGImageGetDataProvider(native)).?;
@@ -373,7 +373,7 @@ test "macOS photo codecs preserve orientation, grayscale profiles, alpha and one
             try std.testing.expectEqual(image.width, metadata.width);
             try std.testing.expectEqual(image.height, metadata.height);
             if (comptime std.mem.eql(u8, sample[0], "jxl-gray16.jxl")) {
-                try std.testing.expectEqual(@as(c_int, 0), n.CGColorSpaceGetModel(n.CGImageGetColorSpace(image.native).?));
+                try std.testing.expectEqual(@as(c_int, 0), n.CGColorSpaceGetModel(n.CGImageGetColorSpace(image.raster()).?));
             }
             if (comptime std.mem.eql(u8, sample[0], "jxl-alpha.jxl")) {
                 const pixels = image.ownedPixels().?;

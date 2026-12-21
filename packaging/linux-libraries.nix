@@ -1,6 +1,7 @@
-{ pkgs, libraw, nixpkgsSource, zig }:
+{ pkgs, libraw, nixpkgsSource, zig, resvg }:
 let
   lib = pkgs.lib;
+  licenseId = import ./license-id.nix lib;
   # --static consults Requires.private even for a library that ultimately stays
   # shared. Supply its development metadata transitively, rather than maintaining
   # a second handwritten copy of each library's private dependency graph.
@@ -61,7 +62,7 @@ let
     ];
     postFixup = "";
   });
-  dependencies = [ sdl3 vips libtiff lcms2 libdeflate zlib libjpeg libpng libwebp pkgs.libx11 pkgs.libxi pkgs.libxext pkgs.libxfixes libraw ] ++ privateMetadata;
+  dependencies = [ sdl3 vips libtiff lcms2 libdeflate zlib libjpeg libpng libwebp pkgs.libx11 pkgs.libxi pkgs.libxext pkgs.libxfixes libraw resvg ] ++ privateMetadata;
   sourcePackages = dependencies ++ [ pkgs.glibc pkgs.stdenv.cc.cc pkgs.dejavu_fonts zig ];
   sourceInputs = lib.unique (lib.concatMap (package:
     lib.optional (package ? src && lib.isDerivation package.src) package.src
@@ -74,13 +75,15 @@ in {
     version = package.version or "";
     library = builtins.unsafeDiscardStringContext (toString (package.lib or package.out or package));
     homepage = package.meta.homepage or "";
-    licenses = map (license: if builtins.isAttrs license then license.spdxId or license.shortName or "unknown" else toString license)
-      (lib.toList (package.meta.license or []));
+    licenses = map licenseId (lib.toList (package.meta.license or []));
   }) sourcePackages));
   librarySources = pkgs.linkFarm "yekk-library-sources" (map (source: {
     name = builtins.unsafeDiscardStringContext (builtins.baseNameOf (toString source));
     path = source;
-  }) sourceInputs ++ [{ name = "nixpkgs-build-recipes"; path = nixpkgsSource; }]
+  }) sourceInputs ++ [
+    { name = "nixpkgs-build-recipes"; path = nixpkgsSource; }
+    { name = "yekk-resvg-local.patch"; path = ./resvg-local.patch; }
+  ]
     ++ lib.optional pkgs.stdenv.hostPlatform.isx86_64 {
       name = "yekk-libraw-ahd.patch";
       path = ./libraw-ahd.patch;

@@ -72,8 +72,10 @@ fn run(argc: c_int, argv: [*][*:0]const u8) !void {
     record("decode", 0, started, before);
     output("{{\"mode\":\"image\",\"width\":{d},\"height\":{d},\"bits\":{d},\"decoded_bytes\":{d},\"workers\":{d}}}\n", .{ image.width, image.height, image.bits, image.bytes, workers });
     if (checksum) {
-        const bytes: [*]const u8 = @ptrCast(image.image.?.data);
-        const hash = std.hash.XxHash64.hash(0, bytes[0..image.bytes]);
+        const raster = try native.image.rasterize(&image, image.width, image.height, null);
+        defer native.types.unref(raster);
+        const bytes: [*]const u8 = @ptrCast(raster.data);
+        const hash = std.hash.XxHash64.hash(0, bytes[0 .. @as(usize, @intCast(raster.Xsize)) * @as(usize, @intCast(raster.Ysize)) * 4 * (image.bits / 8)]);
         output("{{\"mode\":\"checksum\",\"checksum\":{d}}}\n", .{hash});
     }
     if (std.mem.eql(u8, mode, "decode")) return;

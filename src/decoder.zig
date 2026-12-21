@@ -51,6 +51,23 @@ pub fn loadWithLimits(path: []const u8, max_pixel: u32, allocator: std.mem.Alloc
     const opened = try preflight(path, true);
     defer opened.close();
     const source_format = std.meta.activeTag(opened.format);
+    if (source_format == .svg) {
+        const document = try @import("svg").Document.open(opened, limits.cancel);
+        errdefer document.deinit();
+        const image = try allocator.create(Image);
+        image.* = .{
+            .allocator = allocator,
+            .backing = .{ .svg = document },
+            .source_width = document.extent.width,
+            .source_height = document.extent.height,
+            .width = document.extent.width,
+            .height = document.extent.height,
+            .decoded_bytes = document.source_bytes,
+            .bits_per_component = 8,
+            .backend = .svg,
+        };
+        return image;
+    }
     if (source_format == .webp) {
         const plan = try webp.Plan.read(opened, limits.cancel);
         if (max_pixel == 0) {
@@ -192,7 +209,7 @@ pub fn loadWithLimits(path: []const u8, max_pixel: u32, allocator: std.mem.Alloc
     const image = allocator.create(Image) catch return error.OutOfMemory;
     image.* = .{
         .allocator = allocator,
-        .native = native,
+        .backing = .{ .raster = native },
         .source_width = @intCast(width),
         .source_height = @intCast(height),
         .width = @intCast(decoded_width),
@@ -231,6 +248,13 @@ pub fn metadataWithCancel(path: []const u8, cancel: ?*const std.atomic.Value(boo
     const opened = try preflight(path, false);
     defer opened.close();
     const source_format = std.meta.activeTag(opened.format);
+    if (source_format == .svg) {
+        const document = try @import("svg").Document.open(opened, cancel);
+        defer document.deinit();
+        var result: Metadata = .{ .width = document.extent.width, .height = document.extent.height, .format_len = 3, .alpha = true };
+        @memcpy(result.format[0..3], "svg");
+        return result;
+    }
     if (source_format == .jxl or source_format == .raw) {
         const header = if (source_format == .jxl) try jxl.probe(opened, cancel) else null;
         const size = if (header) |value| value.extent else try raw.probe(opened, cancel);

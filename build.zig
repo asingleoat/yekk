@@ -111,6 +111,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = png })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = jpeg })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = codecs.webp })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = codecs.svg })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source.import_table.get("bmp").? })).step);
     test_step.dependOn(&run_core.step);
     test_step.dependOn(&b.addRunArtifact(catalog_tests).step);
@@ -284,6 +285,9 @@ fn buildLinux(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     linuxLibC(b, jpeg_tests);
     tests.dependOn(&b.addRunArtifact(jpeg_tests).step);
     const webp_tests = b.addTest(.{ .root_module = codecs.webp });
+    const svg_tests = b.addTest(.{ .root_module = codecs.svg });
+    linuxLibC(b, svg_tests);
+    tests.dependOn(&b.addRunArtifact(svg_tests).step);
     linuxLibC(b, webp_tests);
     tests.dependOn(&b.addRunArtifact(webp_tests).step);
     const png_tests = b.addTest(.{ .root_module = png });
@@ -512,16 +516,36 @@ const PhotoModules = struct {
     webp: *std.Build.Module,
     jxl: *std.Build.Module,
     raw: *std.Build.Module,
+    svg: *std.Build.Module,
 
     fn addTo(self: PhotoModules, module: *std.Build.Module) void {
         module.addImport("webp_pixels", self.webp);
         module.addImport("jxl_pixels", self.jxl);
         module.addImport("raw_pixels", self.raw);
+        module.addImport("svg", self.svg);
     }
 };
 
 fn photoModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, source: *std.Build.Module, raster: *std.Build.Module, storage: *std.Build.Module, portable: bool) !PhotoModules {
     var modules: PhotoModules = undefined;
+    modules.svg = b.createModule(.{ .root_source_file = b.path("src/svg.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const svg_bindings = b.addTranslateC(.{ .root_source_file = b.path("src/platform/svg-bindings.h"), .target = target, .optimize = optimize });
+    const svg_include = b.graph.environ_map.get("YEKK_SVG_INCLUDE") orelse return error.EnterNixDevelopmentShell;
+    const svg_library = b.graph.environ_map.get("YEKK_SVG_LIB") orelse return error.EnterNixDevelopmentShell;
+    svg_bindings.addSystemIncludePath(.{ .cwd_relative = svg_include });
+    if (target.result.os.tag == .macos) {
+        const sdk = b.graph.environ_map.get("SDKROOT") orelse return error.EnterNixDevelopmentShell;
+        svg_bindings.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
+        // Cargo's dylib install name points into its temporary build directory.
+        modules.svg.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ svg_library, "libresvg.a" }) });
+    } else {
+        modules.svg.addLibraryPath(.{ .cwd_relative = svg_library });
+        modules.svg.addRPath(.{ .cwd_relative = svg_library });
+        modules.svg.linkSystemLibrary("resvg", .{ .use_pkg_config = .no });
+    }
+    modules.svg.addImport("svg_bindings", svg_bindings.createModule());
+    modules.svg.addImport("source", source);
+    modules.svg.addImport("raster", raster);
     inline for (.{
         .{ "webp", "YEKK_WEBP_INCLUDE", "YEKK_WEBP_LIB", .{"webp"}, .{"libwebp"} },
         .{ "jxl", "YEKK_JXL_INCLUDE", "YEKK_JXL_LIB", .{ "jxl", "jxl_threads" }, .{ "libjxl", "libjxl_threads" } },

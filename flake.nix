@@ -53,16 +53,21 @@
             configureFlags = (old.configureFlags or []) ++ [ "--enable-openmp" ];
           })
         else pkgs.libraw;
+      resvgFor = pkgs: pkgs.resvg.overrideAttrs (old: {
+        patches = (old.patches or []) ++ [ ./packaging/resvg-local.patch ];
+      });
       darwinLibraries = system: import ./packaging/darwin-libraries.nix {
         pkgs = pkgsFor system;
         zigObjc = zig-objc;
         nixpkgsSource = nixpkgsFor system;
+        resvg = resvgFor (pkgsFor system);
         zig = zigFor system;
       };
       linuxLibraries = system: let pkgs = pkgsFor system; in import ./packaging/linux-libraries.nix {
         inherit pkgs;
         libraw = librawFor pkgs;
         nixpkgsSource = nixpkgs-unstable;
+        resvg = resvgFor (pkgsFor system);
         zig = zigFor system;
       };
       linuxLibc = pkgs: pkgs.runCommand "yekk-libc.conf" {
@@ -89,7 +94,7 @@
           default = yekk;
           yekk = pkgs.stdenvNoCC.mkDerivation {
             pname = "yekk";
-            version = "0.2.11";
+            version = "0.2.12";
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [
@@ -99,7 +104,9 @@
               ];
             };
             nativeBuildInputs = [ (zigFor system) ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config pkgs.makeWrapper pkgs.desktop-file-utils ];
-            buildInputs = [ pkgs.libtiff pkgs.libdeflate pkgs.zlib pkgs.libjpeg_turbo (webpFor pkgs) pkgs.libjxl (librawFor pkgs) ] ++ (if pkgs.stdenv.hostPlatform.isDarwin then [ pkgs.apple-sdk ] else [ pkgs.sdl3 pkgs.vips pkgs.lcms2 pkgs.fontconfig pkgs.libx11 pkgs.libxi pkgs.libxext pkgs.libxfixes ]);
+            buildInputs = [ (resvgFor pkgs) pkgs.libtiff pkgs.libdeflate pkgs.zlib pkgs.libjpeg_turbo (webpFor pkgs) pkgs.libjxl (librawFor pkgs) ] ++ (if pkgs.stdenv.hostPlatform.isDarwin then [ pkgs.apple-sdk ] else [ pkgs.sdl3 pkgs.vips pkgs.lcms2 pkgs.fontconfig pkgs.libx11 pkgs.libxi pkgs.libxext pkgs.libxfixes ]);
+            YEKK_SVG_INCLUDE = "${resvgFor pkgs}/include";
+            YEKK_SVG_LIB = "${resvgFor pkgs}/lib";
             YEKK_TIFF_LIB = "${pkgs.lib.getLib pkgs.libtiff}/lib";
             YEKK_TIFF_INCLUDE = "${pkgs.lib.getDev pkgs.libtiff}/include";
             YEKK_DEFLATE_INCLUDE = "${pkgs.lib.getDev pkgs.libdeflate}/include";
@@ -207,7 +214,7 @@
       devShells = eachSystem (system:
         let pkgs = pkgsFor system; in {
           default = pkgs.mkShell {
-            packages = [ (zigFor system) pkgs.libtiff pkgs.libdeflate pkgs.zlib pkgs.libjpeg_turbo (webpFor pkgs) pkgs.libjxl (librawFor pkgs) pkgs.python3 ] ++ (if pkgs.stdenv.hostPlatform.isDarwin then [ pkgs.apple-sdk ] else [ pkgs.pkg-config pkgs.sdl3 pkgs.vips pkgs.lcms2 pkgs.fontconfig pkgs.libx11 pkgs.libxi pkgs.libxext pkgs.libxfixes pkgs.shared-mime-info pkgs.procps pkgs.dbus pkgs.xorg-server pkgs.xdotool pkgs.zenity pkgs.weston pkgs.openbox pkgs.xdg-desktop-portal pkgs.xdg-desktop-portal-gtk pkgs.patchelf pkgs.binutils pkgs.strace pkgs.bubblewrap ]);
+            packages = [ (zigFor system) (resvgFor pkgs) pkgs.libtiff pkgs.libdeflate pkgs.zlib pkgs.libjpeg_turbo (webpFor pkgs) pkgs.libjxl (librawFor pkgs) pkgs.python3 ] ++ (if pkgs.stdenv.hostPlatform.isDarwin then [ pkgs.apple-sdk ] else [ pkgs.pkg-config pkgs.sdl3 pkgs.vips pkgs.lcms2 pkgs.fontconfig pkgs.libx11 pkgs.libxi pkgs.libxext pkgs.libxfixes pkgs.shared-mime-info pkgs.procps pkgs.dbus pkgs.xorg-server pkgs.xdotool pkgs.zenity pkgs.weston pkgs.openbox pkgs.xdg-desktop-portal pkgs.xdg-desktop-portal-gtk pkgs.patchelf pkgs.binutils pkgs.strace pkgs.bubblewrap ]);
             YEKK_TEST_PORTAL = if pkgs.stdenv.hostPlatform.isLinux then "${pkgs.xdg-desktop-portal}" else "";
             YEKK_TEST_PORTAL_GTK = if pkgs.stdenv.hostPlatform.isLinux then "${pkgs.xdg-desktop-portal-gtk}" else "";
             YEKK_LINUX_LOADER = if pkgs.stdenv.hostPlatform.isLinux then pkgs.stdenv.cc.bintools.dynamicLinker else "";
@@ -217,6 +224,8 @@
             # Production RGB16 TIFF backend and the optional paging probe.
             YEKK_DARWIN_RELEASE_ASSETS = if pkgs.stdenv.hostPlatform.isDarwin then
               "${(darwinLibraries system).notices}" else "";
+            YEKK_SVG_INCLUDE = "${resvgFor pkgs}/include";
+            YEKK_SVG_LIB = "${resvgFor pkgs}/lib";
             YEKK_TIFF_LIB = "${pkgs.lib.getLib pkgs.libtiff}/lib";
             YEKK_TIFF_INCLUDE = "${pkgs.lib.getDev pkgs.libtiff}/include";
             YEKK_DEFLATE_INCLUDE = "${pkgs.lib.getDev pkgs.libdeflate}/include";

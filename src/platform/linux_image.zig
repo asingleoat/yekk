@@ -12,6 +12,7 @@ const source_file = @import("source");
 const webp = @import("webp_pixels");
 const jxl = @import("jxl_pixels");
 const raw = @import("raw_pixels");
+const svg = @import("svg");
 var decode_workers: usize = 1;
 var busy_workers: std.atomic.Value(usize) = .init(0);
 var srgb16: [65536]f32 = undefined;
@@ -50,6 +51,13 @@ pub fn probeWithCancel(path: [*:0]const u8, result: *Metadata, cancel: ?*const s
     if (cancel) |flag| if (flag.load(.acquire)) return -1;
     const file = source_file.open(std.mem.span(path), false) catch return -1;
     defer file.close();
+    if (file.format == .svg) {
+        const document = svg.Document.open(file, cancel) catch return -1;
+        defer document.deinit();
+        result.* = .{ .width = document.extent.width, .height = document.extent.height, .bits = 8, .alpha = true };
+        @memcpy(result.format[0..3], "svg");
+        return 0;
+    }
     if (file.format == .webp) {
         const plan = webp.Plan.read(file, cancel) catch return -1;
         if (plan.extent()) |size| {
@@ -110,6 +118,7 @@ pub fn probeWithCancel(path: [*:0]const u8, result: *Metadata, cancel: ?*const s
     return 0;
 }
 pub fn formats() void {
+    inline for (source_file.svg_suffixes) |suffix| _ = c.puts(suffix);
     inline for (source_file.raw_suffixes) |suffix| _ = c.puts(suffix);
     inline for (.{ ".bmp", ".pbm", ".pgm", ".ppm", ".pnm", ".webp", ".jxl", ".png", ".jpg", ".jpeg", ".jpe", ".jfif" }) |suffix| _ = c.puts(suffix);
     // Report enabled image readers, rather than every installed native plugin.
@@ -302,6 +311,20 @@ pub fn loadWithPrefix(prefix_bytes: usize, allocator: std.mem.Allocator, path: [
 pub fn loadOpened(prefix_bytes: usize, allocator: std.mem.Allocator, path: [*:0]const u8, file: source_file.Open, load_options: LoadOptions) !Loaded {
     const owner_offset = std.mem.alignForward(usize, prefix_bytes, 64);
     const kind = std.meta.activeTag(file.format);
+    if (kind == .svg) {
+        const document = try svg.Document.open(file, load_options.cancel);
+        errdefer document.deinit();
+        const slab = try allocator.alignedAlloc(u8, .fromByteUnits(64), owner_offset + @sizeOf(Owner));
+        const owner: *Owner = @ptrCast(@alignCast(slab[owner_offset..].ptr));
+        owner.* = .{ .allocator = allocator, .slab = slab };
+        return .{ .prefix = @ptrCast(slab.ptr), .pixels = .{
+            .svg = .{ .document = document, .owner = owner },
+            .width = document.extent.width,
+            .height = document.extent.height,
+            .bits = 8,
+            .bytes = document.source_bytes,
+        } };
+    }
     if (kind == .jpeg) {
         const plan = try @import("jpeg").Plan.read(file, load_options.cancel);
         if (!plan.native) {
@@ -582,18 +605,61 @@ pub fn free(image: *Image) void {
     for (old.levels) |level| t.unref(level);
     if (old.tiff_overview) |overview| t.unref(overview.image);
     t.unref(old.working);
+    if (old.svg) |vector| {
+        vector.document.deinit();
+        Owner.destroy(vector.owner);
+    }
     // The last native source reference can release the caller's whole record.
     t.unref(old.image);
 }
 pub fn pixel(image: *Image, x: c_int, y: c_int, rgba: *[4]u16) c_int {
     if (x < 0 or y < 0 or x >= image.width or y >= image.height) return -1;
-    const base = c.vips_image_get_data(image.image) orelse return -1;
+    const source = image.image orelse return -1;
+    const base = c.vips_image_get_data(source) orelse return -1;
     const offset = (@as(usize, @intCast(y)) * image.width + @as(usize, @intCast(x))) * 4;
     if (image.bits == 16) @memcpy(rgba, @as([*]const u16, @ptrCast(@alignCast(base)))[offset..][0..4]) else {
         const values: [*]const u8 = @ptrCast(base);
         for (rgba, 0..) |*value, i| value.* = @as(u16, values[offset + i]) * 257;
     }
     return 0;
+}
+
+pub fn renderSvg(document: svg.Document, size: Extent, transform: svg.Transform, cancel: ?*const std.atomic.Value(bool)) !*c.VipsImage {
+    const bytes = try svg.storageBytes(size);
+    try reserveTemporary(bytes);
+    defer releaseTemporary(bytes);
+    const pixels: [*]u8 = @ptrCast(c.g_try_malloc(bytes) orelse return error.OutOfMemory);
+    errdefer c.g_free(pixels);
+    try document.render(size, transform, pixels[0..bytes], cancel);
+    for (std.mem.bytesAsSlice([4]u8, pixels[0..bytes])) |*rgba| {
+        const alpha: u32 = rgba[3];
+        if (alpha == 0 or alpha == 255) continue;
+        for (rgba[0..3]) |*channel| channel.* = straight(channel.*, alpha);
+    }
+    const surface = c.vips_image_new_from_memory(pixels, bytes, @intCast(size.width), @intCast(size.height), 4, c.VIPS_FORMAT_UCHAR) orelse return error.OutOfMemory;
+    surface.*.Type = c.VIPS_INTERPRETATION_sRGB;
+    c.g_object_set_data_full(@ptrCast(surface), "yekk-svg-pixels", pixels, c.g_free);
+    return surface;
+}
+
+pub fn straight(premultiplied: u32, alpha: u32) u8 {
+    return @intCast(@min(255, (premultiplied * 255 + alpha / 2) / alpha));
+}
+
+pub fn linear8(sample: u8) f32 {
+    return srgb8[sample];
+}
+
+/// Returns an owned raster for export, thumbnails, and wallpaper.
+pub fn rasterize(image: *const Image, width: u32, height: u32, cancel: ?*const std.atomic.Value(bool)) !*c.VipsImage {
+    if (image.svg) |vector| {
+        const size = svg.fit(vector.document.extent, width, height);
+        return renderSvg(vector.document, size, .{
+            .xx = @as(f64, @floatFromInt(size.width)) / @as(f64, @floatFromInt(image.width)),
+            .yy = @as(f64, @floatFromInt(size.height)) / @as(f64, @floatFromInt(image.height)),
+        }, cancel);
+    }
+    return @ptrCast(@alignCast(c.g_object_ref(image.image orelse return error.NativeImageFailed).?));
 }
 fn rawLinear(comptime Sample: type, comptime opaque_source: bool, out_arg: [*c]c.VipsRegion, sequence: ?*anyopaque) c_int {
     const output = &out_arg[0];

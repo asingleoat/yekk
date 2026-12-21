@@ -131,7 +131,11 @@ fn run(argc: c_int, argv: [*][*:0]const u8) !void {
                 const pixels = image.ownedPixels() orelse return error.NoOwnedPixels;
                 output("{{\"mode\":\"checksum\",\"checksum\":{d}}}\n", .{std.hash.XxHash64.hash(0, pixels)});
             }
-            if (dump_prefix) |prefix| try dumpRgba(image.native, prefix, 0);
+            if (dump_prefix) |prefix| {
+                const raster = try @import("presentation.zig").rasterize(image, image.width, image.height, null);
+                defer n.CFRelease(raster);
+                try dumpRgba(raster, prefix, 0);
+            }
             output("{{\"mode\":\"image\",\"width\":{d},\"height\":{d},\"bits\":{d},\"backend\":\"{s}\"}}\n", .{ image.width, image.height, image.bits_per_component, @tagName(image.backend) });
             break :measure elapsed;
         };
